@@ -14,7 +14,7 @@ import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Callable, Hashable, Iterator, Literal, Sequence
+from typing import Any, Callable, Iterator, Literal, Sequence
 
 import anndata
 import lightning.pytorch as pl
@@ -720,23 +720,6 @@ def _clean_up_after_interrupt(error: BaseException, module: CellariumModule, sig
     release_unused_memory()
 
 
-class FitCache(dict[Hashable, TrainedModule]):
-    """
-    The trained modules whose fitted statistics api functions can reuse, keyed by the recipe that produced each (see
-    :mod:`cellarium.ml.api._data_transforms`). Private to a :class:`CellariumData`, and separate from
-    ``cdata.trained_modules``, which holds the modules for users to look at.
-    """
-
-    def find(self, recipe: Any) -> TrainedModule | None:
-        """The trained module for ``recipe`` (preferring an exact match), or one that ``recipe.is_served_by``."""
-        if recipe in self:
-            return self[recipe]
-        for other, trained in self.items():
-            if recipe.is_served_by(other):
-                return trained
-        return None
-
-
 class LazyObs:
     """
     A lazily-opened, queryable view over an `obs` parquet database written by
@@ -1316,7 +1299,6 @@ class CellariumData:
         self._obsm = ObsmMapping(n_obs=self._datamodule.dadc)
         self._obs_computed = ObsComputedMapping(n_obs=self._datamodule.dadc, owner=self)
         self._trained_modules = TrainedModulesMapping()
-        self._fit_cache = FitCache()
         self._hvg: pd.Series | None = None
         # the obsm entries that cml.tl.embed made, with the trained module and the array it made each from
         self._embedding_sources: dict[str, tuple[TrainedModule, Any]] = {}
@@ -1718,8 +1700,9 @@ class CellariumData:
         the files, or the deltacells dataset), what identifies its cells, ``obs_computed``, ``obsm``, ``hvg`` and
         ``trained_modules`` (each module as a Lightning checkpoint, with its training history). A view is saved with
         the data it was taken from (its :attr:`root`) and the positions of its cells in it; the ``obsm``,
-        ``obs_computed``, ``hvg`` and ``trained_modules`` of the root are not saved. The fitted statistics that api
-        functions reuse are not saved either, so the first call that needs them computes them again.
+        ``obs_computed``, ``hvg`` and ``trained_modules`` of the root are not saved. The statistics that api functions
+        fit and reuse (such as ``trained_modules["onepass_raw"]``) are trained modules, so they are saved and are
+        reused after :meth:`load`.
 
         The functions in ``obs_columns`` must be importable by name (defined at the top level of a module) to be saved.
 
@@ -2309,11 +2292,12 @@ class CellariumDataView(CellariumData):
     converted and passed on to the model.
 
     A view has its own, view-sized ``obs`` (reading from the root's), ``obsm``, ``obs_computed``, ``hvg``,
-    ``trained_modules`` and fitted-statistics cache, so models trained on a view do not touch the parent's. ``obsm``
-    and ``obs_computed`` start as copies of the parent's, restricted to the cells of the view; the rest starts empty
-    (the parent's HVGs and trained modules were fit to other cells). To use a module trained on the parent anyway,
-    assign it explicitly: ``view.trained_modules["scvi"] = parent.trained_modules["scvi"]``. The datamodule has the
-    settings that the parent's had when the view was made.
+    and ``trained_modules`` (the statistics that api functions fit included), so models trained on a view do not
+    touch the parent's. ``obsm`` and ``obs_computed`` start as copies of the parent's, restricted to the cells of
+    the view; the rest starts empty (the parent's HVGs and trained modules were fit to other cells). To use a module
+    trained on the parent anyway, assign it explicitly:
+    ``view.trained_modules["scvi"] = parent.trained_modules["scvi"]``. The datamodule has the settings that the
+    parent's had when the view was made.
 
     Attributes:
         parent: The data this view was taken from.

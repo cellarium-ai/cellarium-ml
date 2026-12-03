@@ -17,7 +17,7 @@ from tqdm.auto import tqdm
 from cellarium.ml import CellariumModule, CellariumPipeline
 from cellarium.ml.api import _cnmf_consensus as cc
 from cellarium.ml.api import _cnmf_plots as plots
-from cellarium.ml.api._data_transforms import OnePassRecipe, fit_or_reuse
+from cellarium.ml.api._data_transforms import RAW_COUNTS, TPM, fit_or_reuse
 from cellarium.ml.api._obsm_storage import ObsmWriter
 from cellarium.ml.api.cellariumdata import CellariumData, _device_of, fit_and_register
 from cellarium.ml.api.utils import LossHistory, PreciseProgressBar, release_memory_after, resolve_device
@@ -496,7 +496,7 @@ class NMFOutput:
         device = resolve_device(accelerator)
         given = [mean_g is not None, std_g is not None, var_names_g is not None]
         if not any(given):
-            tpm_stats = fit_or_reuse(cdata, OnePassRecipe(target_count=1_000_000), accelerator).module.model
+            tpm_stats = fit_or_reuse(cdata, TPM, accelerator).module.model
             mean_g, std_g, var_names_g = tpm_stats.mean_g, tpm_stats.std_g, tpm_stats.var_names_g
         elif not all(given):
             raise ValueError("mean_g, std_g, and var_names_g must all be provided for Z-scoring")
@@ -755,7 +755,7 @@ def cnmf(
     ks = sorted(int(k) for k in ks)
 
     # the statistics of the raw counts, for dividing each gene by its standard deviation
-    recipe = OnePassRecipe(normalize_total=False)
+    recipe = RAW_COUNTS
     onepass_model = fit_or_reuse(cdata, recipe, accelerator).module.model
     cpu_transforms: list[torch.nn.Module] = []
     if cdata.hvg is None:

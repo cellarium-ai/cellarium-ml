@@ -899,6 +899,12 @@ def hvg_seurat_v3(args: ArgsType = None) -> None:
             --trainer.accelerator gpu \
             --trainer.devices 1
 
+    If a ``onepass_mean_var_std`` run has already computed the mean and variance of the same raw counts (with no
+    transforms but ``Densify``, and the same ``batch_index_n``, or any batches if this run has none), pass its
+    checkpoint to skip the first epoch::
+
+        --model.model.init_args.onepass_checkpoint runs/onepass/checkpoints/epoch=0-step=100.ckpt
+
     Args:
         args: Arguments to parse. If ``None`` the arguments are taken from ``sys.argv``.
     """

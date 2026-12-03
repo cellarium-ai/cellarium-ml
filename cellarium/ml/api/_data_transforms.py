@@ -3,35 +3,59 @@
 
 """
 Recipes for the statistics models that api functions fit over all the genes of ``cdata.datamodule``: the
-:class:`~cellarium.ml.models.OnePassMeanVarStd` that the highly variable gene flavors ``"seurat"`` and ``"kotliar"``
-and the z-scoring of :func:`~cellarium.ml.api.tools.pca` read, and the :class:`~cellarium.ml.models.HVGSeuratV3`.
+:class:`~cellarium.ml.models.OnePassMeanVarStd` that the highly variable gene flavors ``"seurat"`` and ``"kotliar"``,
+the z-scoring of :func:`~cellarium.ml.api.tools.pca`, the scaling of :func:`~cellarium.ml.api.tools.cnmf` and
+:func:`~cellarium.ml.api.preprocessing.pseudobulk` read, and the :class:`~cellarium.ml.models.HVGSeuratV3`.
 
-A recipe says everything that determines what such a model computes. It builds the module to fit, and it is the key
-under which the fitted module is kept in the private cache of the :class:`~cellarium.ml.api.CellariumData`, so that
-asking for the same statistics again (a different ``n_top_genes``, another HVG flavor, another PCA) does not read the
-data again. The models do not know what is later done with their statistics (the HVG flavor and ``n_top_genes``, for
-example), so those are not part of a recipe.
+A recipe says everything that determines what such a model computes. It builds the module to fit, and the fitted
+module is stored in ``cdata.trained_modules`` (under :meth:`OnePassRecipe.key`, unless the caller names it) with the
+recipe in its ``config``, so that asking for the same statistics again (a different ``n_top_genes``, another HVG
+flavor, another PCA, a saved and loaded session) does not read the data again. The models do not know what is later
+done with their statistics (the HVG flavor and ``n_top_genes``, for example), so those are not part of a recipe.
+Nor is the precision of the accumulators: statistics fit in float32 (on MPS) serve everywhere.
+
+Reading the data is what takes the time, so a pass that fits one :class:`OnePassRecipe` also fits the
+:data:`DEFAULT_ONEPASS_RECIPES` that the api functions use (unless they are fit already), each over its own
+preprocessing of the same counts.
 """
 
+import math
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import lightning.pytorch as pl
+import numpy as np
+import torch
 from torch import nn
 
-from cellarium.ml import CellariumModule
+from cellarium.ml import CellariumModule, CellariumPipeline
 from cellarium.ml.api._datamodule_context import batch_index_field, temporary_batch_keys
 from cellarium.ml.api.cellariumdata import CellariumData, TrainedModule, fit_and_register
-from cellarium.ml.models import HVGSeuratV3, OnePassMeanVarStd
+from cellarium.ml.api.utils import resolve_device
+from cellarium.ml.models import CellariumModel, HVGSeuratV3, OnePassMeanVarStd
 from cellarium.ml.transforms import Densify, Log1p, NormalizeTotal
 from cellarium.ml.utilities.data import AnnDataField
+
+Accelerator = Literal["cpu", "mps", "cuda", "auto"]
+
+_DEFAULT_TARGET_COUNT = 10_000
+_DEFAULT_EPS = 1e-6
 
 
 def _batch_keys(batch_key: str | None) -> dict[str, AnnDataField]:
     if batch_key is None:
         return {}
     return {"batch_index_n": batch_index_field(batch_key)}
+
+
+def _n_batch(cdata: CellariumData, batch_key: str | None) -> int:
+    return 1 if batch_key is None else cdata.datamodule.obs_key_nunique(batch_key)
+
+
+def accumulator_dtype_for(accelerator: Accelerator) -> Literal["float32", "float64"]:
+    """The precision of the accumulators of the statistics models: float32 on MPS (which has no float64)."""
+    return "float32" if resolve_device(accelerator).type == "mps" else "float64"
 
 
 @dataclass(frozen=True)
@@ -45,8 +69,8 @@ class OnePassRecipe:
     The defaults of ``target_count`` and ``eps`` are those of :class:`~cellarium.ml.transforms.NormalizeTotal`.
     """
 
-    target_count: int = 10_000
-    eps: float = 1e-6
+    target_count: int = _DEFAULT_TARGET_COUNT
+    eps: float = _DEFAULT_EPS
     log1p: bool = False
     batch_key: str | None = None
     normalize_total: bool = True
@@ -61,21 +85,32 @@ class OnePassRecipe:
         """The transforms to run after those of :meth:`cpu_transforms`."""
         return [Densify(), *([Log1p()] if self.log1p else [])]
 
+    def dense_transforms(self) -> list[nn.Module]:
+        """All the transforms of :meth:`cpu_transforms` and :meth:`transforms`, to run on the dense counts."""
+        return [*self.cpu_transforms(), *([Log1p()] if self.log1p else [])]
+
     def batch_keys(self) -> dict[str, AnnDataField]:
         """The data fields beyond ``cdata.datamodule.batch_keys`` that the module needs in order to run."""
         return _batch_keys(self.batch_key)
 
-    def build_module(self, cdata: CellariumData) -> CellariumModule:
-        n_batch = 1 if self.batch_key is None else cdata.datamodule.obs_key_nunique(self.batch_key)
+    def build_model(
+        self, cdata: CellariumData, accumulator_dtype: Literal["float32", "float64"] = "float64"
+    ) -> OnePassMeanVarStd:
+        return OnePassMeanVarStd(
+            var_names_g=cdata.datamodule.var_names_g,
+            algorithm="shifted_data",
+            n_batch=_n_batch(cdata, self.batch_key),
+            output_path=None,
+            accumulator_dtype=accumulator_dtype,
+        )
+
+    def build_module(
+        self, cdata: CellariumData, accumulator_dtype: Literal["float32", "float64"] = "float64"
+    ) -> CellariumModule:
         return CellariumModule(
             cpu_transforms=self.cpu_transforms(),
             transforms=self.transforms(),
-            model=OnePassMeanVarStd(
-                var_names_g=cdata.datamodule.var_names_g,
-                algorithm="shifted_data",
-                n_batch=n_batch,
-                output_path=None,
-            ),
+            model=self.build_model(cdata, accumulator_dtype),
         )
 
     def is_served_by(self, other: Any) -> bool:
@@ -100,10 +135,41 @@ class OnePassRecipe:
         batches = "" if self.batch_key is None else f" by {self.batch_key}"
         return " > ".join(steps) + batches
 
+    def key(self) -> str:
+        """
+        The key of the fitted module in ``cdata.trained_modules``, for example ``"onepass_raw"``,
+        ``"onepass_norm1e4_log1p"`` or ``"onepass_norm1e6_by_donor"``. Different recipes have different keys.
+        """
+        parts = ["onepass"]
+        if self.normalize_total:
+            exponent = round(math.log10(self.target_count)) if self.target_count > 0 else 0
+            target = f"1e{exponent}" if 10**exponent == self.target_count else str(self.target_count)
+            parts.append(f"norm{target}")
+            if self.eps != _DEFAULT_EPS:
+                parts.append(f"eps{self.eps:g}")
+        else:
+            parts.append("raw")
+        if self.log1p:
+            parts.append("log1p")
+        if self.batch_key is not None:
+            parts.append(f"by_{self.batch_key}")
+        return "_".join(parts)
+
+
+# the statistics that the api functions use by default: a pass that fits a OnePassRecipe fits these too
+RAW_COUNTS = OnePassRecipe(normalize_total=False)  # cnmf (and the HVG flavor "seurat_v3")
+NORMALIZED = OnePassRecipe()  # the HVG flavors "seurat" and "kotliar"
+NORMALIZED_LOG1P = OnePassRecipe(log1p=True)  # pca
+TPM = OnePassRecipe(target_count=1_000_000)  # the refit of cnmf
+DEFAULT_ONEPASS_RECIPES = (RAW_COUNTS, NORMALIZED, NORMALIZED_LOG1P, TPM)
+
 
 @dataclass(frozen=True)
 class SeuratV3Recipe:
-    """A :class:`~cellarium.ml.models.HVGSeuratV3` over the counts of all genes, per ``batch_key`` if it is given."""
+    """
+    A :class:`~cellarium.ml.models.HVGSeuratV3` over the counts of all genes, per ``batch_key`` if it is given. Its
+    first epoch, the mean and variance of the raw counts, is the :meth:`onepass_recipe`.
+    """
 
     batch_key: str | None = None
 
@@ -111,27 +177,33 @@ class SeuratV3Recipe:
         """The data fields beyond ``cdata.datamodule.batch_keys`` that the module needs in order to run."""
         return _batch_keys(self.batch_key)
 
+    def onepass_recipe(self) -> OnePassRecipe:
+        """The statistics that take the place of the first epoch of the model."""
+        return OnePassRecipe(normalize_total=False, batch_key=self.batch_key)
+
     def build_module(
         self,
         cdata: CellariumData,
+        onepass: OnePassMeanVarStd,
         n_top_genes: int,
         accumulator_dtype: Literal["float32", "float64"] = "float64",
     ) -> CellariumModule:
         """
-        ``n_top_genes`` is what the model precomputes when it is fit; the fitted statistics do not depend on it, so
-        the result can be read for any number of genes. ``accumulator_dtype`` is the precision of the model's sums,
-        which has to be float32 on a device without float64 (MPS).
+        ``onepass`` is the fitted :meth:`onepass_recipe` (or a module that serves it). ``n_top_genes`` is what the
+        model precomputes when it is fit; the fitted statistics do not depend on it, so the result can be read for
+        any number of genes. ``accumulator_dtype`` is the precision of the model's sums, which has to be float32 on
+        a device without float64 (MPS).
         """
-        n_batch = 1 if self.batch_key is None else cdata.datamodule.obs_key_nunique(self.batch_key)
         return CellariumModule(
             transforms=[Densify()],
             model=HVGSeuratV3(
                 var_names_g=cdata.datamodule.var_names_g,
                 n_top_genes=n_top_genes,
                 use_batch_key=self.batch_key is not None,
-                n_batch=n_batch,
+                n_batch=_n_batch(cdata, self.batch_key),
                 output_path=None,
                 accumulator_dtype=accumulator_dtype,
+                onepass=onepass,
             ),
         )
 
@@ -143,50 +215,205 @@ class SeuratV3Recipe:
         """A short description of the statistics, for the record of what was computed."""
         return "hvg_seurat_v3" + ("" if self.batch_key is None else f" by {self.batch_key}")
 
+    def key(self) -> str:
+        """The key of the fitted module in ``cdata.trained_modules``."""
+        return "hvg_seurat_v3" + ("" if self.batch_key is None else f"_by_{self.batch_key}")
+
+
+Recipe = OnePassRecipe | SeuratV3Recipe
+
+
+class OnePassBundle(CellariumModel):
+    """
+    Several :class:`~cellarium.ml.models.OnePassMeanVarStd`, each over its own preprocessing of the same dense counts,
+    fit in one pass over the data. Each branch is the :meth:`OnePassRecipe.dense_transforms` of a recipe and its
+    model; a branch without a ``batch_key`` does not see the batches.
+
+    The bundle is not kept: once it is fit, each model is put in the module of its own recipe (see
+    :func:`fit_or_reuse`).
+    """
+
+    def __init__(
+        self,
+        recipes: list[OnePassRecipe],
+        models: list[OnePassMeanVarStd],
+    ) -> None:
+        super().__init__()
+        self.recipes = list(recipes)
+        self.branches = nn.ModuleList(
+            CellariumPipeline([*recipe.dense_transforms(), model]) for recipe, model in zip(recipes, models)
+        )
+
+    @property
+    def models(self) -> list[OnePassMeanVarStd]:
+        models = [branch[-1] for branch in self.branches]
+        assert all(isinstance(model, OnePassMeanVarStd) for model in models)
+        return models  # type: ignore[return-value]
+
+    def reset_parameters(self) -> None:
+        for model in self.models:
+            model.reset_parameters()
+
+    def forward(
+        self,
+        x_ng: torch.Tensor,
+        var_names_g: np.ndarray,
+        batch_index_n: torch.Tensor | None = None,
+        total_mrna_umis_n: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor | None]:
+        for recipe, branch in zip(self.recipes, self.branches):
+            # the transforms make new tensors: each branch starts from the same counts
+            batch: dict[str, Any] = {"x_ng": x_ng, "var_names_g": var_names_g}
+            if recipe.batch_key is not None:
+                batch["batch_index_n"] = batch_index_n
+            if total_mrna_umis_n is not None:
+                batch["total_mrna_umis_n"] = total_mrna_umis_n
+            branch(batch)
+        return {}
+
+    def on_train_start(self, trainer: pl.Trainer) -> None:
+        for model in self.models:
+            model.on_train_start(trainer)
+
+    def on_train_epoch_end(self, trainer: pl.Trainer) -> None:
+        # combines the statistics of the processes, and ends the training after the one epoch
+        for model in self.models:
+            model.on_train_epoch_end(trainer)
+
+
+def _recipe_of(trained: TrainedModule) -> Recipe | None:
+    recipe = trained.config.get("recipe")
+    return recipe if isinstance(recipe, (OnePassRecipe, SeuratV3Recipe)) else None
+
+
+def find_trained(cdata: CellariumData, recipe: Recipe) -> TrainedModule | None:
+    """
+    The complete module in ``cdata.trained_modules`` fit for ``recipe`` (preferred), or for a recipe that serves it
+    (see ``recipe.is_served_by``), or ``None``.
+    """
+    served = []
+    for trained in cdata.trained_modules.values():
+        fitted_for = _recipe_of(trained)
+        if trained.complete and fitted_for is not None and recipe.is_served_by(fitted_for):
+            if fitted_for == recipe:
+                return trained
+            served.append(trained)
+    return served[0] if served else None
+
+
+def _fit(
+    cdata: CellariumData,
+    module: CellariumModule,
+    accelerator: Accelerator,
+    batch_keys: dict[str, AnnDataField],
+    key: str | None,
+    config: dict[str, Any],
+) -> TrainedModule:
+    trainer = pl.Trainer(
+        accelerator=accelerator,
+        devices=1,
+        logger=False,
+        enable_checkpointing=False,
+    )
+    ctx = temporary_batch_keys(cdata.datamodule, batch_keys) if batch_keys else nullcontext()
+    with ctx:
+        return fit_and_register(cdata, trainer, module, key, config=config, batch_keys=batch_keys)
+
+
+def _fit_onepass_recipes(
+    cdata: CellariumData,
+    recipe: OnePassRecipe,
+    accelerator: Accelerator,
+    key_added: str | None,
+) -> TrainedModule:
+    """
+    Fit ``recipe``, and in the same pass the :data:`DEFAULT_ONEPASS_RECIPES` that are not fit yet (and that it does
+    not serve), and store each in ``cdata.trained_modules``: ``recipe`` under ``key_added`` (or its key), the others
+    under their keys. If the fit is interrupted, nothing is stored.
+    """
+    recipes = [recipe] + [
+        default
+        for default in DEFAULT_ONEPASS_RECIPES
+        if default != recipe and not default.is_served_by(recipe) and find_trained(cdata, default) is None
+    ]
+    accumulator_dtype = accumulator_dtype_for(accelerator)
+    bundle = OnePassBundle(recipes, [r.build_model(cdata, accumulator_dtype) for r in recipes])
+    print(f"Computing statistics in one pass over the data: {', '.join(r.key() for r in recipes)}")
+    fitted = _fit(
+        cdata,
+        CellariumModule(transforms=[Densify()], model=bundle),
+        accelerator,
+        recipe.batch_keys(),
+        key=None,
+        config={"recipes": recipes},
+    )
+
+    assert isinstance(fitted.module.model, OnePassBundle)
+    requested = None
+    for each, model in zip(recipes, fitted.module.model.models):
+        # the module that a fit of the recipe alone would have made, with the statistics of the bundle
+        module = each.build_module(cdata, accumulator_dtype)
+        module.configure_model()
+        module.model.load_state_dict(model.state_dict())
+        trained = TrainedModule(
+            module=module,
+            config={"recipe": each},
+            n_epochs=fitted.n_epochs,
+            complete=True,
+            batch_keys=each.batch_keys(),
+        )
+        cdata.trained_modules[key_added if each is recipe and key_added is not None else each.key()] = trained
+        if each is recipe:
+            requested = trained
+    assert requested is not None
+    return requested
+
 
 def fit_or_reuse(
     cdata: CellariumData,
-    recipe: OnePassRecipe | SeuratV3Recipe,
-    accelerator: Literal["cpu", "mps", "cuda", "auto"],
+    recipe: Recipe,
+    accelerator: Accelerator,
     key_added: str | None = None,
     **build_kwargs: Any,
 ) -> TrainedModule:
     """
-    The trained module for ``recipe``: one already fit for the recipe (or one that stands in for it, see
-    ``recipe.is_served_by``) if ``cdata`` has it, else a new one fit over ``cdata.datamodule``. New fits are kept
-    for later calls.
+    The trained module for ``recipe``: one already in ``cdata.trained_modules`` that was fit for the recipe (or for
+    one that stands in for it, see ``recipe.is_served_by``), else a new one fit over ``cdata.datamodule``.
 
-    If ``key_added`` is given, the trained module is also stored as ``cdata.trained_modules[key_added]``. Without
-    it the module is only in the private cache, so it does not replace anything the user can see.
+    A new fit is stored in ``cdata.trained_modules``, under ``key_added`` or else the recipe's key, with the recipe
+    as its ``config["recipe"]``; a fit of a :class:`OnePassRecipe` also fits and stores the
+    :data:`DEFAULT_ONEPASS_RECIPES` that are not fit yet. A :class:`SeuratV3Recipe` takes its first epoch from its
+    :meth:`~SeuratV3Recipe.onepass_recipe` (fit or reused the same way). If ``key_added`` is given and the module is
+    reused, it is also stored under ``key_added``.
 
     Args:
         cdata: :class:`CellariumData` instance containing the data.
         recipe: The statistics to fit.
-        accelerator: The accelerator to use for training the module, in ["cpu", "mps", "cuda", "auto"].
+        accelerator: The accelerator to use for training the module, in ["cpu", "mps", "cuda", "auto"]. On MPS the
+            accumulators are float32.
         key_added: The key under which to store the trained module in ``cdata.trained_modules``, replacing any
             module already there under that key.
         **build_kwargs: Passed to ``recipe.build_module`` when a new module is fit.
     """
-    trained = cdata._fit_cache.find(recipe)
-    if trained is None:
-        trainer = pl.Trainer(
-            accelerator=accelerator,
-            devices=1,
-            logger=False,
-            enable_checkpointing=False,
-        )
-        batch_keys = recipe.batch_keys()
-        ctx = temporary_batch_keys(cdata.datamodule, batch_keys) if batch_keys else nullcontext()
-        with ctx:
-            trained = fit_and_register(
-                cdata,
-                trainer,
-                recipe.build_module(cdata, **build_kwargs),  # type: ignore[arg-type]
-                key_added,
-                config=asdict(recipe),
-                batch_keys=batch_keys,
-            )
-        cdata._fit_cache[recipe] = trained
-    elif key_added is not None:
-        cdata.trained_modules[key_added] = trained
-    return trained
+    trained = find_trained(cdata, recipe)
+    if trained is not None:
+        if key_added is not None:
+            cdata.trained_modules[key_added] = trained
+        return trained
+
+    if isinstance(recipe, OnePassRecipe):
+        return _fit_onepass_recipes(cdata, recipe, accelerator, key_added)
+
+    onepass = fit_or_reuse(cdata, recipe.onepass_recipe(), accelerator).module.model
+    assert isinstance(onepass, OnePassMeanVarStd)
+    module = recipe.build_module(
+        cdata, onepass=onepass, accumulator_dtype=accumulator_dtype_for(accelerator), **build_kwargs
+    )
+    return _fit(
+        cdata,
+        module,
+        accelerator,
+        recipe.batch_keys(),
+        key=recipe.key() if key_added is None else key_added,
+        config={"recipe": recipe},
+    )

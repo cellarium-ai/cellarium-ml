@@ -16,7 +16,7 @@ from lightning.pytorch.strategies import DDPStrategy
 
 from cellarium.ml.core.datamodule import CellariumAnnDataDataModule
 from cellarium.ml.models.model import CellariumModel
-from cellarium.ml.utilities.distributed import get_rank_and_num_replicas
+from cellarium.ml.models.onepass_mean_var_std import OnePassMeanVarStd
 from cellarium.ml.utilities.testing import (
     assert_arrays_equal,
     assert_columns_and_array_lengths_equal,
@@ -49,11 +49,11 @@ def _fit_loess_with_jitter(
 
 class HVGSeuratV3(CellariumModel):
     """
-    Compute highly variable genes using the Seurat v3 method in two Lightning epochs.
+    Compute highly variable genes using the Seurat v3 method in two Lightning epochs, or in one if the per-batch
+    means and variances of the counts are given (see ``onepass``).
 
-    **Epoch 0** — streams data to accumulate per-batch mean and variance. The sums are of the counts minus a
-    per-batch, per-gene shift (the mean of the first cells seen from that batch), so that the variance is not
-    computed as a difference of two large, nearly equal numbers.
+    **Epoch 0** — streams data to accumulate the per-batch mean and variance of the counts, in a
+    :class:`OnePassMeanVarStd` (``self.onepass``). Skipped if ``onepass`` or ``onepass_checkpoint`` gives them.
 
     Between epochs — fits a LOESS model of ``log10(var) ~ log10(mean)`` per batch
     to estimate a regularized standard deviation and per-cell clip value.
@@ -67,6 +67,12 @@ class HVGSeuratV3(CellariumModel):
 
     Both epochs use only sums of positive terms or of shifted values, so the accumulators can be float32
     (see ``accumulator_dtype``) with little loss of accuracy.
+
+    The given statistics must be those of the raw counts that this model is trained on (with only
+    :class:`~cellarium.ml.transforms.Densify` in front of it), of the same genes. They are per batch, with the same
+    batches as this model, or, if this model has a single batch (``n_batch=1``), of any batches (which are then
+    pooled). The model can not check what the statistics were computed from: statistics of normalized counts give
+    wrong genes.
 
     The ``flavor`` argument controls how genes are ranked across batches when
     ``n_batch > 1``, matching the two multi-batch modes in Scanpy:
@@ -107,6 +113,11 @@ class HVGSeuratV3(CellariumModel):
             for a gene to make the final list.
         accumulator_dtype: The dtype of the accumulators, ``"float64"`` (default) or ``"float32"``. Use
             ``"float32"`` on devices without float64 support (MPS).
+        onepass: A trained :class:`OnePassMeanVarStd` of the raw counts (see above), whose statistics replace
+            epoch 0. For use in Python; the command line passes ``onepass_checkpoint`` instead.
+        onepass_checkpoint: The path of a checkpoint (local or remote) of a :class:`OnePassMeanVarStd` trained on the
+            raw counts (see above), whose statistics replace epoch 0. It is read when the model is initialized
+            for training.
     """
 
     _VALID_FLAVORS = frozenset({"seurat_v3", "seurat_v3_paper"})
@@ -123,12 +134,22 @@ class HVGSeuratV3(CellariumModel):
         batch_n_cell_minimum: int = 2,
         n_batch_minimum: int = 1,
         accumulator_dtype: Literal["float32", "float64"] = "float64",
+        onepass: OnePassMeanVarStd | None = None,
+        onepass_checkpoint: str | None = None,
     ) -> None:
         super().__init__()
         if flavor not in self._VALID_FLAVORS:
             raise ValueError(f"flavor must be one of {sorted(self._VALID_FLAVORS)}, got {flavor!r}")
-        if accumulator_dtype not in ("float32", "float64"):
-            raise ValueError(f"accumulator_dtype must be 'float32' or 'float64', got {accumulator_dtype!r}")
+        if onepass is not None and onepass_checkpoint is not None:
+            raise ValueError("Pass onepass or onepass_checkpoint, not both.")
+        # the statistics of epoch 0 (this also checks accumulator_dtype)
+        self.onepass = OnePassMeanVarStd(
+            var_names_g=var_names_g,
+            algorithm="shifted_data",
+            n_batch=n_batch,
+            output_path=None,
+            accumulator_dtype=accumulator_dtype,
+        )
         self.accumulator_dtype = accumulator_dtype
         dtype = getattr(torch, accumulator_dtype)
         self.var_names_g = var_names_g
@@ -164,22 +185,21 @@ class HVGSeuratV3(CellariumModel):
             raise ValueError(f"n_batch_minimum ({n_batch_minimum}) cannot exceed n_batch ({n_batch}).")
         self.n_batch_minimum = n_batch_minimum
 
-        self._current_epoch: int = 0
-
-        # Epoch-0 buffers: shape (n_batch, n_vars). The sums are of ``x - x_shift_bg``, not of ``x``.
-        # The cell count is int64 so that it stays exact past 2**24 cells (a float32 count stops incrementing there).
-        self.x_shift_bg: torch.Tensor
-        self.x_shift_set_b: torch.Tensor
-        self.x_sums_bg: torch.Tensor
-        self.x_squared_sums_bg: torch.Tensor
-        self.x_size_b: torch.Tensor
-        self.register_buffer("x_shift_bg", torch.zeros(n_batch, n_vars, dtype=dtype))
-        self.register_buffer("x_shift_set_b", torch.zeros(n_batch, dtype=torch.bool))
-        self.register_buffer("x_sums_bg", torch.zeros(n_batch, n_vars, dtype=dtype))
-        self.register_buffer("x_squared_sums_bg", torch.zeros(n_batch, n_vars, dtype=dtype))
-        self.register_buffer("x_size_b", torch.zeros(n_batch, dtype=torch.int64))
-        # whether every batch has a shift (a cache, to skip the work of finding shifts once they all are set)
-        self._shifts_complete = False
+        # the statistics of epoch 0 are given: they are in self.onepass from now on (onepass), or are read into it
+        # when the model is initialized for training (onepass_checkpoint: the model may be built on the meta device,
+        # and the checkpoint is not kept with the model's hyperparameters)
+        self.onepass_checkpoint = onepass_checkpoint
+        if onepass is not None:
+            if self.onepass.x_sums_bg.device.type == "meta":
+                raise ValueError(
+                    "onepass can not be given to a model that is built on the meta device (as the command line "
+                    "builds it): pass onepass_checkpoint instead."
+                )
+            self.onepass.load_moments_from(onepass)
+        self._moments_given = onepass is not None or onepass_checkpoint is not None
+        # the first phase of training: 0 accumulates the statistics of epoch 0, 1 those of epoch 1
+        self._first_phase = 1 if self._moments_given else 0
+        self._phase = self._first_phase
 
         # Set between epochs by on_train_epoch_end after epoch 0: shape (n_batch, n_vars)
         self.mean_bg: torch.Tensor
@@ -200,21 +220,30 @@ class HVGSeuratV3(CellariumModel):
         self.hvg_dfs: dict[int, pd.DataFrame] | None = None
 
     def reset_parameters(self) -> None:
-        self.x_shift_bg.zero_()
-        self.x_shift_set_b.zero_()
-        self.x_sums_bg.zero_()
-        self.x_squared_sums_bg.zero_()
-        self.x_size_b.zero_()
+        if self.onepass_checkpoint is not None:
+            self.onepass.load_moments_from(self._read_onepass_checkpoint(self.onepass_checkpoint))
+        elif not self._moments_given:
+            self.onepass.reset_parameters()
+        # (statistics given as `onepass` were put in self.onepass when the model was built, and stay there)
         self.mean_bg.zero_()
         self.clip_val_bg.zero_()
         self.reg_std_bg.zero_()
         self.clipped_sq_dev_sum_bg.zero_()
         self._dummy_param.data.zero_()
-        self._shifts_complete = False
+        self._phase = self._first_phase
+
+    @staticmethod
+    def _read_onepass_checkpoint(path: str) -> OnePassMeanVarStd:
+        from cellarium.ml.core.module import CellariumModule  # the core imports the models
+
+        model = CellariumModule.load_from_checkpoint(path, map_location="cpu").model
+        if not isinstance(model, OnePassMeanVarStd):
+            raise TypeError(f"onepass_checkpoint {path} holds a {type(model).__name__}, not a OnePassMeanVarStd.")
+        return model
 
     def on_train_epoch_start(self, trainer: pl.Trainer) -> None:
-        """Cache the current epoch number so forward() can branch on it."""
-        self._current_epoch = trainer.current_epoch
+        """Cache the phase of training so forward() can branch on it."""
+        self._phase = self._first_phase + trainer.current_epoch
 
     def forward(
         self,
@@ -242,49 +271,16 @@ class HVGSeuratV3(CellariumModel):
         else:
             batch_index_n = batch_index_n.long()  # needed for scatter_add_
 
-        if self._current_epoch == 0:
-            self._accumulate_epoch0(x_ng, batch_index_n)
-        elif self._current_epoch == 1:
+        if self._phase == 0:
+            self.onepass(x_ng=x_ng, var_names_g=var_names_g, batch_index_n=batch_index_n)
+        elif self._phase == 1:
             self._accumulate_epoch1(x_ng, batch_index_n)
         else:
-            raise RuntimeError(f"HVGSeuratV3 expects max_epochs=2, but got epoch {self._current_epoch}.")
+            raise RuntimeError(
+                f"HVGSeuratV3 trains for {2 - self._first_phase} epoch(s), but this is phase {self._phase}."
+            )
 
         return {}
-
-    def _set_new_shifts(self, x_ng: torch.Tensor, batch_idx_n: torch.Tensor) -> None:
-        """
-        Set the shift of every batch that has cells in ``x_ng`` and no shift yet to the mean of those cells (over
-        all processes, so that every process has the same shifts). The shift only has to be near the mean of the
-        batch: any constant gives the same answer, but a near one avoids the loss of precision.
-        """
-        if self._shifts_complete:
-            return
-        idx_exp_ng = batch_idx_n.unsqueeze(1).expand_as(x_ng)
-        sums_bg = torch.zeros(self.n_batch, self.n_vars, dtype=x_ng.dtype, device=x_ng.device)
-        sums_bg.scatter_add_(0, idx_exp_ng, x_ng)
-        counts_b = torch.bincount(batch_idx_n, minlength=self.n_batch)
-        _, world_size = get_rank_and_num_replicas()
-        if world_size > 1:
-            dist.all_reduce(sums_bg)
-            dist.all_reduce(counts_b)
-        new_b = (counts_b > 0) & ~self.x_shift_set_b
-        mean_bg = sums_bg / counts_b.clamp(min=1).unsqueeze(1)
-        self.x_shift_bg = torch.where(new_b.unsqueeze(1), mean_bg, self.x_shift_bg)
-        self.x_shift_set_b = self.x_shift_set_b | new_b
-        self._shifts_complete = bool(self.x_shift_set_b.all())
-
-    def _accumulate_epoch0(self, x_ng: torch.Tensor, batch_idx_n: torch.Tensor) -> None:
-        x_ng = x_ng.to(self.x_sums_bg.dtype)
-        self._set_new_shifts(x_ng, batch_idx_n)
-        dev_ng = x_ng - self.x_shift_bg[batch_idx_n]
-        idx_exp_ng = batch_idx_n.unsqueeze(1).expand_as(dev_ng)
-        sums_contrib_bg = torch.zeros_like(self.x_sums_bg)
-        sq_sums_contrib_bg = torch.zeros_like(self.x_squared_sums_bg)
-        sums_contrib_bg.scatter_add_(0, idx_exp_ng, dev_ng)
-        sq_sums_contrib_bg.scatter_add_(0, idx_exp_ng, dev_ng**2)
-        self.x_sums_bg = self.x_sums_bg + sums_contrib_bg
-        self.x_squared_sums_bg = self.x_squared_sums_bg + sq_sums_contrib_bg
-        self.x_size_b = self.x_size_b + torch.bincount(batch_idx_n, minlength=self.n_batch)
 
     def _accumulate_epoch1(self, x_ng: torch.Tensor, batch_idx_n: torch.Tensor) -> None:
         x_ng = x_ng.to(self.clipped_sq_dev_sum_bg.dtype)
@@ -297,35 +293,37 @@ class HVGSeuratV3(CellariumModel):
         self.clipped_sq_dev_sum_bg = self.clipped_sq_dev_sum_bg + sq_dev_contrib_bg
 
     def on_train_start(self, trainer: pl.Trainer) -> None:
-        """Validation: if in a distributed setting, use DDP with broadcast_buffers=False."""
+        """
+        Validation: if in a distributed setting, use DDP with broadcast_buffers=False. With the statistics of
+        epoch 0 given, fit the LOESS models now, as epoch 1 is the first.
+        """
         if trainer.world_size > 1:
             if not isinstance(trainer.strategy, DDPStrategy):
                 raise ValueError("HVGSeuratV3 requires the DDP strategy.")
             if trainer.strategy._ddp_kwargs.get("broadcast_buffers") is not False:
                 raise ValueError("HVGSeuratV3 requires broadcast_buffers=False.")
+        if self._first_phase == 1:
+            self._finish_moments(trainer)
 
     def on_train_epoch_end(self, trainer: pl.Trainer) -> None:
-        """Implement the two-step Seurat v3 HVG method using hooks at the end of first and second epochs.
-        After epoch 0, reduce buffers and fit LOESS to set clip_val_bg and reg_std_bg.
-        After epoch 1, reduce buffers and compute hvg_df.
+        """Implement the two-step Seurat v3 HVG method using hooks at the end of first and second phases.
+        After phase 0, combine the statistics of the processes and fit LOESS to set clip_val_bg and reg_std_bg.
+        After phase 1, reduce buffers and compute hvg_df.
         """
-        if trainer.current_epoch == 0:
-            self._finish_epoch0(trainer)
-        elif trainer.current_epoch == 1:
+        if self._phase == 0:
+            if trainer.world_size > 1:
+                self.onepass.merge_across_processes()
+            self._finish_moments(trainer)
+        elif self._phase == 1:
             self._finish_epoch1(trainer)
 
-    def _finish_epoch0(self, trainer: pl.Trainer) -> None:
-        # 1. Reduce epoch-0 buffers to rank 0
-        if trainer.world_size > 1:
-            dist.reduce(self.x_sums_bg, dst=0, op=dist.ReduceOp.SUM)
-            dist.reduce(self.x_squared_sums_bg, dst=0, op=dist.ReduceOp.SUM)
-            dist.reduce(self.x_size_b, dst=0, op=dist.ReduceOp.SUM)
-
-        # 2. Rank 0: compute mean/var per batch; fit LOESS; set clip_val_bg and reg_std_bg
+    def _finish_moments(self, trainer: pl.Trainer) -> None:
+        """Fit LOESS to the statistics of epoch 0 (which every process has), and set clip_val_bg and reg_std_bg."""
+        # 1. Rank 0: compute mean/var per batch; fit LOESS; set clip_val_bg and reg_std_bg
         if trainer.global_rank == 0:
             self._compute_clip_val()
 
-        # 3. Broadcast mean_bg, clip_val_bg and reg_std_bg to all ranks so epoch-1 can use them
+        # 2. Broadcast mean_bg, clip_val_bg and reg_std_bg to all ranks so epoch-1 can use them
         if trainer.world_size > 1:
             dist.broadcast(self.mean_bg, src=0)
             dist.broadcast(self.clip_val_bg, src=0)
@@ -335,17 +333,16 @@ class HVGSeuratV3(CellariumModel):
         # Default to +inf so any batch skipped below (N < batch_n_cell_minimum) acts as a no-op clip.
         self.clip_val_bg.fill_(float("inf"))
         n_vars = self.n_vars
+        # the statistics are computed on the host in float64
+        n_b, mean_bg, m2_bg = (tensor.cpu().numpy() for tensor in self.onepass.batch_moments())
+        mean_bg, m2_bg = mean_bg.astype(np.float64), m2_bg.astype(np.float64)
         for b in range(self.n_batch):
-            N = self.x_size_b[b].item()
+            N = int(n_b[b])
             if N < self.batch_n_cell_minimum:
                 continue
-            # the statistics are computed on the host in float64, from sums of the shifted counts
-            shift_g = self.x_shift_bg[b].cpu().numpy().astype(np.float64)
-            sums = self.x_sums_bg[b].cpu().numpy().astype(np.float64)
-            sq_sums = self.x_squared_sums_bg[b].cpu().numpy().astype(np.float64)
-            mean_g = shift_g + sums / N
+            mean_g = mean_bg[b]
             # Unbiased (sample) variance with Bessel's correction, matching Scanpy's correction=1
-            var_g = (sq_sums - sums**2 / N) / (N - 1)
+            var_g = m2_bg[b] / (N - 1)
 
             not_const = var_g > 0
             estimated_var = np.zeros(n_vars, dtype=np.float64)
@@ -395,9 +392,10 @@ class HVGSeuratV3(CellariumModel):
     def _compute_hvg_df(self, n_top_genes: int, var_df: pd.DataFrame | None = None) -> pd.DataFrame:
         n_vars = self.n_vars
         norm_gene_var_bg = np.zeros((self.n_batch, n_vars), dtype=np.float64)
+        n_b = self.onepass.x_size_b.cpu().numpy()
 
         for b in range(self.n_batch):
-            N = self.x_size_b[b].item()
+            N = int(n_b[b])
             if N < self.batch_n_cell_minimum:
                 continue
             reg_std_g = self.reg_std_bg[b].cpu().numpy().astype(np.float64)
@@ -412,7 +410,7 @@ class HVGSeuratV3(CellariumModel):
         # Only rank over batches with sufficient data (N >= batch_n_cell_minimum); invalid batches
         # have norm_gene_vars == 0 and would otherwise pollute num_batches_high_var
         # and median_ranked with arbitrary rankings of equal values.
-        valid_b = np.array([self.x_size_b[b].item() >= self.batch_n_cell_minimum for b in range(self.n_batch)])
+        valid_b = n_b >= self.batch_n_cell_minimum
         norm_gene_vars_valid_vg = norm_gene_var_bg[valid_b]
 
         # Rank genes within each valid batch v

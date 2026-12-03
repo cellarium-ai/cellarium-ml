@@ -285,8 +285,8 @@ def test_a_view_trains_a_model_on_its_own_cells(cdata):
     assert "pca" in view.trained_modules
     assert view.trained_modules["pca"].module.model.n_components == 3
     # the statistics were fit to the cells of the view, and the parent has nothing
-    assert len(view._fit_cache) > 0
-    assert len(cdata.trained_modules) == 0 and len(cdata._fit_cache) == 0
+    assert "onepass_norm1e4_log1p" in view.trained_modules
+    assert len(cdata.trained_modules) == 0
 
 
 def test_views_use_extra_batch_keys_of_trained_modules(make_h5ad_files):
@@ -383,7 +383,7 @@ def test_a_view_has_its_own_state_with_snapshots_of_obsm_and_obs_computed(cdata)
     assert view.obs_computed["flag"].tolist() == cdata.obs_computed["flag"].iloc[positions].tolist()
     assert np.array_equal(view.obs_computed["score"], np.arange(40)[positions] * 1.5)
     # everything else starts empty
-    assert view.hvg is None and len(view.trained_modules) == 0 and len(view._fit_cache) == 0
+    assert view.hvg is None and len(view.trained_modules) == 0
     # and is independent of the parent
     view.obsm["emb"][0, 0] = -1
     view.obsm["other"] = np.zeros((4, 1))

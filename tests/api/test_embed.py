@@ -66,10 +66,10 @@ def test_embed_with_scvi_provides_the_batch_column(cdata):
 def test_embed_rejects_a_module_that_cannot_embed(cdata):
     highly_variable_genes(cdata, n_top_genes=10, flavor="seurat", accelerator="cpu")
     pca(cdata, n_components=3, zscore=True, accelerator="cpu")
-    assert "onepass" in cdata.trained_modules  # the statistics of the z-score: not an embedding
+    assert "onepass_norm1e4_log1p" in cdata.trained_modules  # the statistics of the z-score: not an embedding
     with pytest.raises(TypeError, match="cannot predict"):
-        embed(cdata, "onepass", accelerator="cpu")
-    assert "X_onepass" not in cdata.obsm
+        embed(cdata, "onepass_norm1e4_log1p", accelerator="cpu")
+    assert "X_onepass_norm1e4_log1p" not in cdata.obsm
 
 
 # ---- the cached embedding and to_anndata ----

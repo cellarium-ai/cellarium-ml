@@ -18,7 +18,7 @@ from cellarium.ml.data import DistributedAnnDataCollection, IterableDistributedA
 from cellarium.ml.models import OnePassMeanVarStd
 from cellarium.ml.transforms import Log1p, NormalizeTotal
 from cellarium.ml.utilities.data import AnnDataField, collate_fn
-from tests.common import BoringDataset
+from tests.common import BoringDataset, BoringDatasetSCVI
 
 
 @pytest.fixture
@@ -117,9 +117,10 @@ def test_onepass_mean_var_std_multi_device(
     for transform in transforms:
         batch = transform(**batch)
     x = batch["x_ng"]
+    # the sample variance, as scanpy computes it
     expected_mean = torch.mean(x, dim=0)
-    expected_var = torch.var(x, dim=0, unbiased=False)
-    expected_std = torch.std(x, dim=0, unbiased=False)
+    expected_var = torch.var(x, dim=0, correction=1)
+    expected_std = torch.std(x, dim=0, correction=1)
 
     np.testing.assert_allclose(expected_mean, actual_mean, atol=1e-5)
     np.testing.assert_allclose(expected_var, actual_var, atol=1e-4)
@@ -167,9 +168,7 @@ def test_load_from_checkpoint_multi_device(tmp_path: Path, algorithm: Literal["n
     np.testing.assert_allclose(model.mean_g, loaded_model.mean_g, atol=1e-6)
     np.testing.assert_allclose(model.var_g, loaded_model.var_g, atol=1e-6)
     np.testing.assert_allclose(model.std_g, loaded_model.std_g, atol=1e-6)
-    if algorithm == "shifted_data":
-        assert model.x_shift is not None and loaded_model.x_shift is not None
-        np.testing.assert_allclose(model.x_shift, loaded_model.x_shift, atol=1e-6)
+    np.testing.assert_allclose(model.x_shift_bg, loaded_model.x_shift_bg, atol=1e-6)
     assert model.algorithm == loaded_model.algorithm
 
 
@@ -185,25 +184,173 @@ def test_cell_count_is_exact_beyond_float32_integers(algorithm: Literal["naive",
 
 
 @pytest.mark.parametrize("mean", [1, 100])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
+@pytest.mark.parametrize("accumulator_dtype", ["float32", "float64"])
 @pytest.mark.parametrize("algorithm", ["naive", "shifted_data"])
-def test_accuracy(mean: float, dtype: torch.dtype, algorithm: Literal["naive", "shifted_data"]):
+def test_accuracy(
+    mean: float, accumulator_dtype: Literal["float32", "float64"], algorithm: Literal["naive", "shifted_data"]
+):
     n_trials = 5_000_000
     std = 0.1
-    x = mean + std * torch.randn(n_trials, dtype=dtype)
+    x = mean + std * torch.randn(n_trials, dtype=torch.float64)
 
-    onepass = OnePassMeanVarStd(var_names_g=np.array(["x"]), algorithm=algorithm)
-    for chunk in x.split(1000):
+    onepass = OnePassMeanVarStd(var_names_g=np.array(["x"]), algorithm=algorithm, accumulator_dtype=accumulator_dtype)
+    for chunk in x.float().split(1000):
         onepass(x_ng=chunk[:, None], var_names_g=["x"])
 
+    x = x.float().double()  # the data that the model saw
     mean_expected = x.mean().item()
     mean_actual = onepass.mean_g[0].item()
     assert mean_actual == pytest.approx(mean_expected, rel=1e-5)
 
-    var_expected = x.var(correction=0).item()
+    var_expected = x.var(correction=1).item()
     var_actual = onepass.var_g[0].item()
-    if algorithm == "naive" and dtype == torch.float32 and mean == 100:
+    if algorithm == "naive" and accumulator_dtype == "float32" and mean == 100:
         with pytest.raises(AssertionError):
             assert var_actual == pytest.approx(var_expected, rel=1e-3)
     else:
         assert var_actual == pytest.approx(var_expected, rel=1e-3)
+
+
+def test_statistics_are_float32_whatever_the_accumulators():
+    onepass = OnePassMeanVarStd(var_names_g=np.array(["a", "b"]), n_batch=2, output_path=None)
+    assert onepass.x_sums_bg.dtype == torch.float64
+    onepass(x_ng=torch.ones(3, 2), var_names_g=np.array(["a", "b"]), batch_index_n=torch.tensor([0, 1, 1]))
+    for statistic in (onepass.mean_g, onepass.var_g, onepass.std_g, onepass.batch_mean_bg, onepass.batch_var_bg):
+        assert statistic.dtype == torch.float32
+
+
+def test_rejects_unknown_options():
+    with pytest.raises(ValueError, match="accumulator_dtype"):
+        OnePassMeanVarStd(var_names_g=np.array(["a"]), accumulator_dtype="float16")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="algorithm"):
+        OnePassMeanVarStd(var_names_g=np.array(["a"]), algorithm="welford")  # type: ignore[arg-type]
+
+
+def test_variance_of_a_single_cell_is_zero_and_of_no_cells_nan():
+    """As in scanpy: a batch of one cell has variance 0 (no Bessel's correction), one without cells NaN."""
+    var_names = np.array(["a", "b"])
+    onepass = OnePassMeanVarStd(var_names_g=var_names, n_batch=3, output_path=None)
+    x = torch.tensor([[1.0, 2.0], [3.0, 5.0], [7.0, 11.0]])
+    onepass(x_ng=x, var_names_g=var_names, batch_index_n=torch.tensor([0, 0, 1]))
+
+    torch.testing.assert_close(onepass.batch_mean_bg[:2], torch.tensor([[2.0, 3.5], [7.0, 11.0]]))
+    torch.testing.assert_close(onepass.batch_var_bg[:2], torch.tensor([[2.0, 4.5], [0.0, 0.0]]))
+    assert onepass.batch_mean_bg[2].isnan().all() and onepass.batch_var_bg[2].isnan().all()
+    # the empty batch does not count in the statistics of all the cells
+    torch.testing.assert_close(onepass.mean_g, x.mean(0))
+    torch.testing.assert_close(onepass.var_g, x.var(0, correction=1))
+
+
+def test_shifts_are_set_per_batch_when_a_batch_first_appears():
+    n_genes = 4
+    var_names = np.array([f"gene_{i}" for i in range(n_genes)])
+    model = OnePassMeanVarStd(var_names_g=var_names, n_batch=3, output_path=None)
+
+    def step(x: np.ndarray, batch: list[int]) -> None:
+        model(x_ng=torch.tensor(x, dtype=torch.float32), var_names_g=var_names, batch_index_n=torch.tensor(batch))
+
+    # batches 0 and 1 are in the first step, batch 2 is not
+    step(np.array([[1, 2, 3, 4], [3, 4, 5, 6], [10, 10, 10, 10]]), [0, 0, 1])
+    assert model.x_shift_set_b.tolist() == [True, True, False]
+    assert not model._shifts_complete
+    torch.testing.assert_close(model.x_shift_bg[0].float(), torch.tensor([2.0, 3.0, 4.0, 5.0]))
+    torch.testing.assert_close(model.x_shift_bg[1].float(), torch.tensor([10.0, 10.0, 10.0, 10.0]))
+
+    # batch 2 appears in the second step, and the shifts of 0 and 1 stay as they were
+    step(np.array([[100, 200, 300, 400], [20, 20, 20, 20], [50, 60, 70, 80]]), [2, 1, 2])
+    assert model.x_shift_set_b.tolist() == [True, True, True]
+    assert model._shifts_complete
+    torch.testing.assert_close(model.x_shift_bg[2].float(), torch.tensor([75.0, 130.0, 185.0, 240.0]))  # type: ignore[unreachable]
+    torch.testing.assert_close(model.x_shift_bg[1].float(), torch.tensor([10.0, 10.0, 10.0, 10.0]))
+    assert model.x_size_b.tolist() == [2, 2, 2]
+
+    # whatever the shifts, the mean is the mean of the counts of the batch
+    torch.testing.assert_close(
+        model.batch_mean_bg, torch.tensor([[2.0, 3.0, 4.0, 5.0], [15.0, 15.0, 15.0, 15.0], [75.0, 130.0, 185.0, 240.0]])
+    )
+
+
+def test_naive_algorithm_does_not_shift():
+    var_names = np.array(["a"])
+    model = OnePassMeanVarStd(var_names_g=var_names, algorithm="naive", output_path=None)
+    model(x_ng=torch.tensor([[1.0], [3.0]]), var_names_g=var_names)
+    assert not model.x_shift_set_b.any() and (model.x_shift_bg == 0).all()
+    assert model.x_sums_bg.item() == 4.0
+
+
+def _fit_batches(var_names: np.ndarray, chunks: list[tuple[np.ndarray, np.ndarray]], n_batch: int):
+    model = OnePassMeanVarStd(var_names_g=var_names, n_batch=n_batch, output_path=None)
+    for x, batch in chunks:
+        model(x_ng=torch.from_numpy(x), var_names_g=var_names, batch_index_n=torch.from_numpy(batch))
+    return model
+
+
+def test_load_moments_from_another_model_with_the_same_batches_or_pooled():
+    rng = np.random.default_rng(0)
+    var_names = np.array(["a", "b", "c"])
+    x = rng.poisson(5.0, size=(50, 3)).astype(np.float32) * rng.uniform(1, 100, size=3).astype(np.float32)
+    batch = rng.integers(0, 4, size=50)
+    source = _fit_batches(var_names, [(x[:20], batch[:20]), (x[20:], batch[20:])], n_batch=4)
+
+    same = OnePassMeanVarStd(var_names_g=var_names, n_batch=4, output_path=None, accumulator_dtype="float32")
+    same.load_moments_from(source)
+    assert same.x_sums_bg.dtype == torch.float32
+    torch.testing.assert_close(same.batch_mean_bg, source.batch_mean_bg)
+    torch.testing.assert_close(same.batch_var_bg, source.batch_var_bg)
+    assert same.x_size_b.tolist() == source.x_size_b.tolist()
+
+    pooled = OnePassMeanVarStd(var_names_g=var_names, n_batch=1, output_path=None)
+    pooled.load_moments_from(source)
+    expected = _fit_batches(var_names, [(x, np.zeros(50, dtype=np.int64))], n_batch=1)
+    torch.testing.assert_close(pooled.mean_g, expected.mean_g)
+    torch.testing.assert_close(pooled.var_g, expected.var_g)
+    assert pooled.x_size_b.tolist() == [50]
+
+    # and training on goes on from them
+    more = rng.poisson(5.0, size=(10, 3)).astype(np.float32)
+    pooled(x_ng=torch.from_numpy(more), var_names_g=var_names)
+    torch.testing.assert_close(pooled.var_g, torch.from_numpy(np.concatenate([x, more])).var(0, correction=1))
+
+    with pytest.raises(ValueError, match="numbers of batches"):
+        OnePassMeanVarStd(var_names_g=var_names, n_batch=2, output_path=None).load_moments_from(source)
+
+
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_per_batch_statistics_multi_device(tmp_path: Path, batch_size: int):
+    """
+    With several devices (TEST_DEVICES=2), every process has other cells of each batch, and its own shifts: the
+    processes combine their statistics at the end of the epoch, and every process has those of all the cells.
+    """
+    devices = int(os.environ.get("TEST_DEVICES", "1"))
+    rng = np.random.default_rng(3)
+    n, n_batch = 30, 3
+    var_names = np.array([f"gene_{i}" for i in range(4)])
+    scale_g = np.array([1.0, 10.0, 1000.0, 1e5], dtype=np.float32)
+    x = (rng.poisson(3.0, size=(n, 4)) * scale_g).astype(np.float32)
+    batch_index = rng.integers(0, n_batch, size=n)
+    batch_index[:n_batch] = np.arange(n_batch)  # every batch has cells
+    loader = torch.utils.data.DataLoader(
+        BoringDatasetSCVI(x, batch_index, var_names), batch_size=batch_size, collate_fn=collate_fn
+    )
+
+    model = OnePassMeanVarStd(var_names_g=var_names, n_batch=n_batch, output_path=None)
+    module = CellariumModule(model=model)
+    strategy = DDPStrategy(broadcast_buffers=False) if devices > 1 else "auto"
+    trainer = pl.Trainer(
+        barebones=True,
+        accelerator="cpu",
+        devices=devices,
+        max_epochs=1,
+        strategy=strategy,  # type: ignore[arg-type]
+    )
+    trainer.fit(module, train_dataloaders=loader)
+
+    # every process (not only rank 0) has the statistics of all the cells
+    x64 = x.astype(np.float64)
+    expected_mean_bg = np.stack([x64[batch_index == b].mean(0) for b in range(n_batch)])
+    expected_var_bg = np.stack([x64[batch_index == b].var(0, ddof=1) for b in range(n_batch)])
+    assert model.x_size_b.tolist() == np.bincount(batch_index, minlength=n_batch).tolist()
+    np.testing.assert_allclose(model.batch_mean_bg, expected_mean_bg, rtol=1e-6)
+    np.testing.assert_allclose(model.batch_var_bg, expected_var_bg, rtol=1e-6)
+    np.testing.assert_allclose(model.mean_g, x64.mean(0), rtol=1e-6)
+    np.testing.assert_allclose(model.var_g, x64.var(0, ddof=1), rtol=1e-6)
