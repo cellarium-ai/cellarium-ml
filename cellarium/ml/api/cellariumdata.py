@@ -30,6 +30,7 @@ from lightning.fabric.utilities.cloud_io import _load as load_checkpoint_file
 from tqdm.auto import tqdm
 
 from cellarium.ml import CellariumAnnDataDataModule, CellariumModule
+from cellarium.ml.api import _sampling
 from cellarium.ml.api._cell_ids import CELL_ID_COLUMN
 from cellarium.ml.api._cell_order import warn_if_cells_are_grouped
 from cellarium.ml.api._datamodule_context import temporary_batch_keys
@@ -1830,6 +1831,117 @@ class CellariumData:
         if len(positions) == 0:
             raise ValueError("The selection is empty: a view must contain at least one cell.")
         return CellariumDataView(self, positions)
+
+    def sample_per_group(
+        self, by: str | Sequence[str], n: int, seed: int = 0, *, dropna: bool = True
+    ) -> "CellariumDataView":
+        """
+        A :class:`CellariumDataView` of at most ``n`` cells, drawn at random, of each group of cells with the same
+        values in the columns ``by``; a group of at most ``n`` cells is kept whole. Only the combinations of values
+        that some cell has are groups (see :meth:`count_per_group` for their sizes).
+
+        Each cell has a random priority, a hash of its cell ID (see :attr:`cell_ids`) and ``seed``, and the ``n``
+        cells of lowest priority in each group are kept. So the same ``seed`` gives the same cells; the cells kept
+        with a smaller ``n`` are among those kept with a larger one; and a cell kept from this data that is also in a
+        view of it is kept from the view too, with the same ``by`` and ``seed``. The order of the cells does not
+        matter.
+
+        The columns are read one at a time as integer codes (the categories of a categorical column are not compared),
+        and nothing else is read: for 100M cells, it takes several GB of memory and seconds, plus the time it takes
+        to read the columns the first time (a deltacells dataset fetches them to its local cache).
+
+        Args:
+            by: The column, or columns, to group the cells by: ``obs`` columns or ``obs_computed`` entries.
+            n: The most cells to keep of each group.
+            seed: The random seed.
+            dropna: Whether to leave out the cells that have a missing value in any of the columns ``by``, as
+                :meth:`pandas.DataFrame.groupby` does. If ``False``, a missing value is a value of its own.
+
+        Raises:
+            KeyError: If a column is neither in ``obs`` nor in ``obs_computed``.
+            ValueError: If a column is in both, if ``n`` is not positive, or if no cell is left (``dropna``).
+        """
+        if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1:
+            raise ValueError(f"n must be a positive integer, got {n!r}.")
+        _, columns, positions = self._group_codes(by, dropna)
+        if len(positions) == 0:
+            raise ValueError("Every cell has a missing value in the columns by, so no cell is left: pass dropna=False.")
+        ids = _sampling.group_ids_of_columns(columns)
+        del columns
+        priorities = _sampling.cell_priorities(self.cell_ids.to_numpy()[positions], seed)
+        return CellariumDataView(self, positions[_sampling.lowest_per_group(ids, priorities, int(n))])
+
+    def count_per_group(self, by: str | Sequence[str], *, dropna: bool = True) -> pd.DataFrame:
+        """
+        The number of cells of each group of cells with the same values in the columns ``by``: a
+        :class:`pandas.DataFrame` with a column for each of ``by`` and the number of cells in ``"n_cells"``, a row for
+        each combination of values that some cell has, sorted by the values (missing values last). It is
+        ``obs.groupby(by, observed=True, dropna=dropna).size()``, without building the groups: the columns are read one
+        at a time as integer codes, so it takes a few GB of memory for 100M cells. A categorical column keeps only
+        the categories that some cell has.
+
+        Args:
+            by: The column, or columns, to group the cells by: ``obs`` columns or ``obs_computed`` entries.
+            dropna: Whether to leave out the cells that have a missing value in any of the columns ``by``. If
+                ``False``, a missing value is a value of its own.
+
+        Raises:
+            KeyError: If a column is neither in ``obs`` nor in ``obs_computed``.
+            ValueError: If a column is in both, or is called ``"n_cells"``.
+        """
+        names, columns, _ = self._group_codes(by, dropna)
+        if "n_cells" in names:
+            raise ValueError("A column called 'n_cells' cannot be counted by: the counts go in a column of that name.")
+        ids = _sampling.group_ids_of_columns(columns)
+        first = _sampling.first_cells(ids)
+        firsts = [codes[first] for codes, _ in columns]
+        # sorted by the codes of the columns, the first column first, with a missing value (-1) after all the others
+        order = np.lexsort([np.where(codes < 0, np.iinfo(np.int64).max, codes) for codes in reversed(firsts)])
+        counts = pd.DataFrame(
+            {
+                name: _sampling.values_of(codes[order], labels)
+                for name, codes, (_, labels) in zip(names, firsts, columns)
+            }
+        )
+        counts["n_cells"] = np.bincount(ids, minlength=len(first))[order]
+        return counts
+
+    def _group_codes(
+        self, by: str | Sequence[str], dropna: bool
+    ) -> tuple[list[str], list[tuple[np.ndarray, Any]], np.ndarray]:
+        """
+        The columns ``by`` (``obs`` columns or ``obs_computed`` entries) as codes (see
+        :func:`~cellarium.ml.api._sampling.column_codes`) for the cells at the returned positions: all the cells, or
+        with ``dropna`` those without a missing value in any of the columns.
+        """
+        names = [by] if isinstance(by, str) else list(by)
+        if not names:
+            raise ValueError("Group the cells by at least one column.")
+        if len(set(names)) != len(names):
+            raise ValueError(f"The columns to group by are repeated: {names}.")
+        obs_columns = set(self.obs.columns)
+        columns = []
+        for name in names:
+            if name in obs_columns and name in self.obs_computed:
+                raise ValueError(f"'{name}' is both an obs column and an obs_computed entry, so it is ambiguous.")
+            if name in obs_columns:
+                values = self.obs[name]
+            elif name in self.obs_computed:
+                values = _per_cell_series(self.obs_computed[name], self.n_obs, f"obs_computed['{name}']")
+            else:
+                raise KeyError(
+                    f"'{name}' is neither an obs column nor an obs_computed entry. obs columns: {sorted(obs_columns)}; "
+                    f"obs_computed: {list(self.obs_computed)}."
+                )
+            columns.append(_sampling.column_codes(values))
+            del values
+        positions = np.arange(self.n_obs, dtype=np.int64)
+        if dropna:
+            present = np.logical_and.reduce([codes >= 0 for codes, _ in columns])
+            if not present.all():
+                positions = positions[present]
+                columns = [(codes[present], labels) for codes, labels in columns]
+        return names, columns, positions
 
     @property
     def cell_ids(self) -> pd.Index:
