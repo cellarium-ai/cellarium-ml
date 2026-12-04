@@ -265,9 +265,13 @@ class OnePassBundle(CellariumModel):
 
     @property
     def models(self) -> list[OnePassMeanVarStd]:
-        models = [branch[-1] for branch in self.branches]
-        assert all(isinstance(model, OnePassMeanVarStd) for model in models)
-        return models  # type: ignore[return-value]
+        models = []
+        for branch in self.branches:
+            assert isinstance(branch, CellariumPipeline)
+            model = branch[-1]
+            assert isinstance(model, OnePassMeanVarStd)
+            models.append(model)
+        return models
 
     def reset_parameters(self) -> None:
         for model in self.models:

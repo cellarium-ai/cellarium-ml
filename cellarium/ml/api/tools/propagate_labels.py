@@ -36,12 +36,13 @@ def _threads(n_jobs: int | None) -> Iterator[None]:
     try:
         import numba
     except ImportError:  # the exact search does not need it
-        numba = None
+        numba = None  # type: ignore[assignment]
     torch_threads = torch.get_num_threads()
     numba_threads = numba.get_num_threads() if numba is not None else None
     torch.set_num_threads(n_jobs)
     if numba is not None:
-        numba.set_num_threads(min(n_jobs, numba.config.NUMBA_NUM_THREADS))
+        # numba.config sets its NUMBA_* values at run time, so mypy does not see them
+        numba.set_num_threads(min(n_jobs, numba.config.NUMBA_NUM_THREADS))  # type: ignore[attr-defined]
     try:
         yield
     finally:
