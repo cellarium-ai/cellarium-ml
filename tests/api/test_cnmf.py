@@ -462,21 +462,27 @@ def test_refit_matches_one_big_batch(output, cdata):
     assert torch.allclose(result["factors_kg"], expected, atol=1e-5, rtol=1e-4)
 
 
-def test_refit_does_not_depend_on_the_chunks_it_works_in(output, cdata):
+def test_refit_in_float32_as_on_mps_matches_float64(output, cdata, monkeypatch):
     output.compute_consensus_factors(k_values=2, density_threshold=1.0)
     mean_g, std_g, var_names_g = _all_gene_tpm_stats(cdata)
     kwargs = dict(mean_g=mean_g, std_g=std_g, var_names_g=var_names_g, accelerator="cpu")
+    in_float64 = output.refit_consensus_factors_zscored_tpm_all_genes(2, **kwargs)
 
-    whole = output.refit_consensus_factors_zscored_tpm_all_genes(2, **kwargs)
-    one_cell_at_a_time = output.refit_consensus_factors_zscored_tpm_all_genes(2, max_device_gb=1e-12, **kwargs)
+    # MPS has no float64: its sums are float32 (centered per batch, and compensated)
+    cnmf_module = sys.modules[cnmf.__module__]  # the module, which `tools` shadows with the function
+    monkeypatch.setattr(cnmf_module, "_solve_dtype", lambda device: torch.float32)
+    in_float32 = output.refit_consensus_factors_zscored_tpm_all_genes(2, **kwargs)
 
-    assert torch.allclose(one_cell_at_a_time["factors_kg"], whole["factors_kg"], atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(in_float32["factors_kg"], in_float64["factors_kg"], atol=1e-5, rtol=1e-4)
 
 
-def test_refit_needs_a_positive_memory_budget(output):
+def test_refit_needs_z_scoring_statistics_for_every_gene(output, cdata):
     output.compute_consensus_factors(k_values=2, density_threshold=1.0)
-    with pytest.raises(ValueError, match="max_device_gb"):
-        output.refit_consensus_factors_zscored_tpm_all_genes(2, max_device_gb=0, accelerator="cpu")
+    mean_g, std_g, var_names_g = _all_gene_tpm_stats(cdata)
+    with pytest.raises(ValueError, match="1 genes of the data have no Z-scoring statistics"):
+        output.refit_consensus_factors_zscored_tpm_all_genes(
+            2, mean_g=mean_g[1:], std_g=std_g[1:], var_names_g=var_names_g[1:], accelerator="cpu"
+        )
 
 
 def test_refit_computes_the_tpm_statistics_by_default(output, cdata):

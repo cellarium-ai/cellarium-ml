@@ -4,17 +4,16 @@
 import gc
 import os
 import warnings
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from typing import Any, Literal
 
 import lightning.pytorch as pl
 import numpy as np
+import pandas as pd
 import torch
-from lightning.fabric.utilities.apply_func import move_data_to_device
 from tqdm.auto import tqdm
 
-from cellarium.ml import CellariumModule, CellariumPipeline
+from cellarium.ml import CellariumModule
 from cellarium.ml.api import _cnmf_consensus as cc
 from cellarium.ml.api import _cnmf_plots as plots
 from cellarium.ml.api._cli_config import (
@@ -29,21 +28,21 @@ from cellarium.ml.api._cli_config import (
 from cellarium.ml.api._data_transforms import RAW_COUNTS, TPM, fit_or_reuse
 from cellarium.ml.api._obsm_storage import ObsmWriter
 from cellarium.ml.api._view_collections import RamCollection, unwrap_collection
-from cellarium.ml.api.cellariumdata import CellariumData, _device_of, fit_and_register
+from cellarium.ml.api.cellariumdata import CellariumData, fit_and_register
 from cellarium.ml.api.utils import LossHistory, PreciseProgressBar, release_memory_after, resolve_device
 from cellarium.ml.callbacks import SaveFinalCheckpoint
 from cellarium.ml.models import AmortizedOnlineNonNegativeMatrixFactorization, OnlineNonNegativeMatrixFactorization
-from cellarium.ml.models.ols import StreamingOrdinaryLeastSquares
-from cellarium.ml.transforms import Densify, DivideByScale, Filter, NormalizeTotal, ZScore
-from cellarium.ml.utilities.data import sparse_tensor_to_scipy_csr, to_torch_sparse_coo, to_torch_sparse_csr
+from cellarium.ml.models.ols import StreamingOrdinaryLeastSquares, _solve_dtype
+from cellarium.ml.transforms import Densify, DivideByScale, Filter, NormalizeTotal
+from cellarium.ml.utilities.data import sparse_rows_cols_values
 
 _FORMAT_VERSION = 1
 _KOTLIAR_DENSITY_THRESHOLD = 0.5
 _KOTLIAR_LOCAL_NEIGHBORHOOD_SIZE = 0.3
-_BYTES_PER_VALUE = 4  # float32
-# the dense Z-scored counts of a chunk of cells are alive in about this many copies at once: as densified, centered,
-# scaled, and the previous chunk until it is replaced
-_DENSE_COPIES = 4
+_TPM_TARGET_COUNT = 1_000_000
+_ZSCORE_EPS = 1e-12  # added to the standard deviation of each gene, as by ZScore
+# the most elements of the temporary (stored counts x programs) array of a sum over the counts of a batch
+_MAX_SCATTER_ELEMENTS = 2**25
 
 Accelerator = Literal["cpu", "mps", "cuda", "auto"]
 
@@ -53,16 +52,96 @@ def _is_nmf_model(model: object) -> bool:
     return any(c.__name__ == "NonNegativeMatrixFactorization" for c in type(model).__mro__)
 
 
-@contextmanager
-def _on_device(module: torch.nn.Module, device: torch.device) -> Iterator[None]:
-    """Move ``module`` to ``device`` for the ``with`` block, and back to where it was."""
-    original = _device_of(module)
-    module.to(device)
-    try:
-        yield
-    finally:
-        if original is not None:
-            module.to(original)
+class _CompensatedSum:
+    """
+    A running sum of tensors with compensated (Kahan) summation: its rounding error stays at about that of a single
+    addition, instead of growing with the number of terms, which matters in float32 (on MPS, which has no float64).
+    """
+
+    def __init__(self, shape: tuple[int, ...], device: torch.device, dtype: torch.dtype) -> None:
+        self.total = torch.zeros(shape, device=device, dtype=dtype)
+        self._compensation = torch.zeros_like(self.total)
+
+    def add(self, value: torch.Tensor) -> None:
+        corrected = value.to(self.total.dtype) - self._compensation
+        total = self.total + corrected
+        self._compensation = (total - self.total) - corrected
+        self.total = total
+
+
+class _ZScoredRegressionSums:
+    """
+    The sums that the ordinary least squares regression (without an intercept) of the TPM-normalized, Z-scored counts
+    of all genes on the loadings ``X`` needs, accumulated from the sparse counts ``C`` without making the Z-scored
+    counts, which are dense.
+
+    With the factor ``s_n`` that makes each cell's counts TPM (``T = diag(s) C``), and the mean ``mu_g`` and the
+    standard deviation (plus ``eps``) ``sigma_g`` of each gene, the targets are ``Y = (T - 1 mu^T) / sigma``, and
+
+        X^T Y = ((s X)^T C - (X^T 1) mu^T) / sigma    and    1^T Y = (s^T C - n mu^T) / sigma,
+
+    exactly, where ``(s X)^T C`` and ``s^T C`` are sums over the stored counts only. Each batch's sums are centered
+    (the ``mu`` terms subtracted) before they are added up, so that the subtraction cancels sums of a batch and not of
+    all the cells, and the batches are added up with compensated summation, in ``dtype``: float64, or float32 on
+    devices without float64 (MPS), where the sums are then about as accurate as those of the dense Z-scored counts in
+    float32. The division by ``sigma`` is done once, at the end.
+
+    Args:
+        k: The number of programs.
+        mean_g: The mean of each gene (in the order of the genes of the counts).
+        sigma_g: The standard deviation of each gene, plus ``eps`` (in the same order).
+        dtype: The precision of the sums.
+    """
+
+    def __init__(self, k: int, mean_g: torch.Tensor, sigma_g: torch.Tensor, dtype: torch.dtype) -> None:
+        device = mean_g.device
+        self.k = k
+        self.mean_g = mean_g.to(dtype)
+        self.sigma_g = sigma_g.to(dtype)
+        self.dtype = dtype
+        # the loadings with a column of ones appended, for the sums of the targets
+        self._centered_sums_kg = _CompensatedSum((k + 1, len(mean_g)), device, dtype)  # (X 1)^T (T - mu)
+        self._sums_k = _CompensatedSum((k + 1,), device, dtype)  # (X 1)^T 1
+        self._XtX_kk = _CompensatedSum((k, k), device, dtype)
+        self.n_obs = 0
+
+    def update(self, loadings_nk: torch.Tensor, counts_ng: torch.Tensor, scale_n: torch.Tensor) -> None:
+        """
+        Add the sums of a batch.
+
+        Args:
+            loadings_nk: The loadings of the cells, dense.
+            counts_ng: The counts of all the genes of the cells, a sparse CSR or COO tensor.
+            scale_n: The factor of each cell that makes its counts TPM.
+        """
+        n_cells, n_genes = counts_ng.shape
+        ones_n1 = torch.ones(n_cells, 1, device=loadings_nk.device, dtype=self.dtype)
+        x1_nk = torch.cat([loadings_nk.to(self.dtype), ones_n1], dim=1)
+        scaled_nk = x1_nk * scale_n.to(self.dtype).unsqueeze(1)
+        # (s X1)^T C: each stored count adds its value times its cell's row of s X1 to its gene's row
+        row, col, values = sparse_rows_cols_values(counts_ng)
+        sums_gk = torch.zeros(n_genes, self.k + 1, device=loadings_nk.device, dtype=self.dtype)
+        step = max(1, _MAX_SCATTER_ELEMENTS // (self.k + 1))
+        for start in range(0, len(values), step):
+            stop = start + step
+            contributions = values[start:stop].to(self.dtype).unsqueeze(1) * scaled_nk[row[start:stop]]
+            sums_gk.index_add_(0, col[start:stop].long(), contributions)
+        x1_sums_k = x1_nk.sum(dim=0)
+        self._centered_sums_kg.add(sums_gk.T - torch.outer(x1_sums_k, self.mean_g))
+        self._sums_k.add(x1_sums_k)
+        self._XtX_kk.add(x1_nk[:, : self.k].T @ x1_nk[:, : self.k])
+        self.n_obs += n_cells
+
+    def sums(self) -> dict[str, Any]:
+        """The sums, as :meth:`~cellarium.ml.models.ols.StreamingOrdinaryLeastSquares.add_sums` takes them."""
+        target_sums_kg = self._centered_sums_kg.total / self.sigma_g
+        return {
+            "XtX_gg": self._XtX_kk.total,
+            "XtY_gk": target_sums_kg[: self.k],
+            "Xsum_g": self._sums_k.total[: self.k],
+            "Ysum_k": target_sums_kg[self.k],
+            "n_obs": self.n_obs,
+        }
 
 
 def _shell_module(
@@ -521,15 +600,16 @@ class NMFOutput:
         var_names_g: np.ndarray | None = None,
         cdata: CellariumData | None = None,
         accelerator: Accelerator = "auto",
-        max_device_gb: float = 2.0,
     ) -> dict[str, torch.Tensor | np.ndarray]:
         """
         Refit the consensus factors using all genes, after TPM normalization, and Z-scoring, in a pass over the cells.
 
         For each cell, the loadings of the consensus programs are inferred as in :meth:`compute_loadings` (from the
         genes and the preprocessing of the model), and then the TPM-normalized, Z-scored expression of all genes is
-        regressed on them by streaming ordinary least squares. The expression of all genes is dense, so it is
-        processed a chunk of cells at a time, as many as fit in ``max_device_gb``, whatever the batch size.
+        regressed on them by ordinary least squares, without an intercept (as in cNMF). The Z-scored expression of all
+        genes is dense, so it is never made: the sums that the regression needs are computed exactly from the sparse
+        counts, since the TPM normalization and the Z-scoring are affine. The sums are in float64 (float32 on MPS, with
+        compensated summation).
 
         Args:
             k: The run identifier, i.e. the number of factors to use from self.consensus to refit.
@@ -541,16 +621,10 @@ class NMFOutput:
             var_names_g: The names of the genes for Z-scoring.
             cdata: The cells to read, by default :attr:`cdata`.
             accelerator: The accelerator for the pass, in ["cpu", "mps", "cuda", "auto"].
-            max_device_gb: The most memory (in GiB) on the accelerator for the dense TPM-normalized, Z-scored counts of
-                all genes. The pass holds about four copies of a chunk of cells at a time (as read, centered, scaled,
-                and the previous chunk until it is replaced), so this sets the chunk size, which is at least one
-                cell. The result does not depend on it.
 
         Returns:
             A dictionary with the refitted factors ``"factors_kg"`` and the gene names ``"var_names_g"``.
         """
-        if max_device_gb <= 0:
-            raise ValueError(f"max_device_gb must be positive, got {max_device_gb}.")
         self._require_consensus(k)
         cdata = self._cells(cdata)
         device = resolve_device(accelerator)
@@ -562,63 +636,56 @@ class NMFOutput:
             raise ValueError("mean_g, std_g, and var_names_g must all be provided for Z-scoring")
         assert mean_g is not None and std_g is not None and var_names_g is not None
 
-        # Both views of a cell start from the raw counts: the preprocessing of the model (which may be anything, for
-        # a model from the command line) and, to regress on, all genes at TPM, Z-scored. The raw batches are sparse
-        # on the cpu, as the transforms that run on the cpu need them.
-        tpm_pipeline = CellariumPipeline([NormalizeTotal(target_count=1_000_000)])
-        zscore_pipeline = CellariumPipeline(
-            [Densify(), ZScore(mean_g=mean_g, std_g=std_g, var_names_g=var_names_g, eps=1e-12)]
-        ).to(device)
-        cpu_transforms = self.nmf_module.cpu_transforms
-        transforms = self.nmf_module.transforms
-
-        ols_solver = None
-        target_var_names_g = None
-        with _on_device(transforms, device):
-            for raw_batch in cdata.predict_batches(None, device=None, desc=f"Refitting k={k}"):
-                # the batch used for inference (HVGs, same transforms as used for training)
-                inference_batch = move_data_to_device(cpu_transforms(dict(raw_batch)), device)
-                inference_batch = transforms(inference_batch)
-                loadings_nk = self.model.infer_loadings(
-                    x_ng=inference_batch["x_ng"],
-                    var_names_g=inference_batch["var_names_g"],
-                    obs_names_n=inference_batch.get("obs_names_n", None),
-                    consensus_factors=self.consensus,
-                    k=k,
-                    normalize=normalize_loadings,
+        # Both views of a cell come from its counts: the model's (its preprocessing, which may be anything for a model
+        # from the command line, applied as when its loadings are computed) and, to regress on, the counts of all the
+        # genes as they were read, which the dataloader workers keep
+        dtype = _solve_dtype(device)
+        tpm_eps = NormalizeTotal(target_count=_TPM_TARGET_COUNT).eps
+        sums: _ZScoredRegressionSums | None = None
+        counts_var_names_g: np.ndarray | None = None
+        batches = cdata.predict_batches(self.nmf_module, device=device, desc=f"Refitting k={k}", keep_counts=True)
+        for batch in batches:
+            loadings_nk = self.model.infer_loadings(
+                x_ng=batch["x_ng"],
+                var_names_g=batch["var_names_g"],
+                consensus_factors=self.consensus,
+                k=k,
+                normalize=normalize_loadings,
+            )
+            counts_ng = batch["counts_ng"]
+            if sums is None:
+                counts_var_names_g = np.asarray(batch["counts_var_names_g"])
+                position_g = pd.Index(np.asarray(var_names_g)).get_indexer(counts_var_names_g)
+                if (position_g < 0).any():
+                    missing = counts_var_names_g[position_g < 0]
+                    raise ValueError(
+                        f"{len(missing)} genes of the data have no Z-scoring statistics, for example {missing[:5]}."
+                    )
+                position = torch.as_tensor(position_g)
+                sums = _ZScoredRegressionSums(
+                    k,
+                    mean_g=torch.as_tensor(mean_g)[position].to(device),
+                    sigma_g=torch.as_tensor(std_g)[position].to(device, dtype) + _ZSCORE_EPS,
+                    dtype=dtype,
                 )
+            # the TPM normalization of NormalizeTotal: by the cell's total, from the data if it has them, else of the
+            # counts of all the genes
+            total_n = batch.get("total_mrna_umis_n")
+            if total_n is None:
+                row, _, values = sparse_rows_cols_values(counts_ng)
+                total_n = torch.zeros(counts_ng.shape[0], device=device, dtype=dtype)
+                total_n.index_add_(0, row, values.to(dtype))
+            scale_n = _TPM_TARGET_COUNT / (total_n.reshape(-1).to(dtype) + tpm_eps)
+            sums.update(loadings_nk, counts_ng, scale_n)
 
-                # the batch used for refitting (all genes, TPM normalized, Z-scored globally - different from training).
-                # It is dense, so only a chunk of the cells at a time: the sums of the fit are additive over cells
-                tpm_batch = tpm_pipeline(dict(raw_batch))
-                tpm_ng = tpm_batch["x_ng"]
-                n_cells, n_genes = tpm_ng.shape
-                chunk_size = max(1, int(max_device_gb * 2**30) // (_DENSE_COPIES * _BYTES_PER_VALUE * n_genes))
-                as_sparse = to_torch_sparse_coo if tpm_ng.layout == torch.sparse_coo else to_torch_sparse_csr
-                tpm_csr = sparse_tensor_to_scipy_csr(tpm_ng)
-                for start in range(0, n_cells, chunk_size):
-                    chunk = {
-                        "x_ng": as_sparse(tpm_csr[start : start + chunk_size]),
-                        "var_names_g": tpm_batch["var_names_g"],
-                    }
-                    target_batch = zscore_pipeline(move_data_to_device(chunk, device))
-
-                    # incremental OLS fit update
-                    if ols_solver is None:
-                        ols_solver = StreamingOrdinaryLeastSquares(
-                            var_names_g=np.arange(k).astype(str),
-                            n_targets=len(target_batch["var_names_g"]),
-                            univariate=False,
-                            ridge_penalty=0.0,
-                        ).to(device)
-                    ols_solver.update(x_ng=loadings_nk[start : start + chunk_size], y_nk=target_batch["x_ng"])
-                    target_var_names_g = target_batch["var_names_g"]
-                    del chunk, target_batch  # before the next chunk is made, not after it
-
-        assert ols_solver is not None and target_var_names_g is not None, "predict_batches yielded no batches"
+        assert sums is not None and counts_var_names_g is not None, "predict_batches yielded no batches"
+        ols_solver = StreamingOrdinaryLeastSquares(
+            var_names_g=np.arange(k).astype(str), n_targets=len(counts_var_names_g), univariate=False, ridge_penalty=0.0
+        ).to(device=device, dtype=dtype)
+        ols_solver.add_sums(**sums.sums())
         factors_kg = ols_solver.solve()
         assert isinstance(factors_kg, torch.Tensor)
-        return {"factors_kg": factors_kg.cpu(), "var_names_g": target_var_names_g}
+        return {"factors_kg": factors_kg.float().cpu(), "var_names_g": counts_var_names_g}
 
     # ---- choosing k ----
 

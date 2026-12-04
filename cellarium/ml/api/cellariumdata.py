@@ -1142,6 +1142,12 @@ class _PositionedChunkDataset(_PositionedMixin, ShardChunkDataset):
     """The dataset of :meth:`CellariumData.predict_batches` for cells that are read a shard at a time."""
 
 
+def _keep_counts(batch: dict[str, Any]) -> dict[str, Any]:
+    """The batch with its counts, and their gene names, also as ``"counts_ng"`` and ``"counts_var_names_g"``, which
+    transforms leave as they are (see :meth:`CellariumData.predict_batches`)."""
+    return batch | {"counts_ng": batch["x_ng"], "counts_var_names_g": batch["var_names_g"]}
+
+
 def _device_of(module: torch.nn.Module) -> torch.device | None:
     """The device of the first parameter or buffer of ``module``, or ``None`` if it has none."""
     for tensor in (*module.parameters(), *module.buffers()):
@@ -2132,6 +2138,7 @@ class CellariumData:
         device: str | torch.device | None = None,
         batch_size: int | None = None,
         desc: str = "Reading cells",
+        keep_counts: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """
         Iterate over batches of all the cells (and no others, once each), for passes that compute something from
@@ -2166,6 +2173,9 @@ class CellariumData:
                 they are (the cpu).
             batch_size: The number of cells per batch (up to), by default that of the datamodule.
             desc: The label of the progress bar.
+            keep_counts: Whether the batches also have the counts as they are read (of all the genes, sparse, before
+                any transform), as ``"counts_ng"``, with their gene names as ``"counts_var_names_g"``, for passes that
+                need both what the model sees and the counts. They are kept by the dataloader workers.
 
         Yields:
             The batches, as dictionaries.
@@ -2176,6 +2186,8 @@ class CellariumData:
         n_obs = self.n_obs
 
         collate_fn: Callable = datamodule.collate_fn
+        if keep_counts:
+            collate_fn = FunctionComposer(first_applied=collate_fn, second_applied=_keep_counts)
         if module is not None:
             module.configure_model()  # idempotent; makes the transforms accessible
             if len(module.cpu_transforms) > 0:
