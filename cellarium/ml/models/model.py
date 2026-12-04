@@ -4,7 +4,7 @@
 from abc import ABCMeta, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable
-from typing import Any, Mapping, Sequence, TypedDict
+from typing import Any, ClassVar, Mapping, Sequence, TypedDict
 
 import lightning.pytorch as pl
 import numpy as np
@@ -20,6 +20,10 @@ class CellariumModel(torch.nn.Module, metaclass=ABCMeta):
     """
     Base class for Cellarium ML compatible models.
     """
+
+    #: Whether :meth:`forward` takes a sparse (CSR or COO) ``x_ng`` as it is, so that no
+    #: :class:`~cellarium.ml.transforms.Densify` is needed in front of the model.
+    accepts_sparse_x_ng: ClassVar[bool] = False
 
     def __init__(self) -> None:
         super(torch.nn.Module, self).__setattr__("_pyro_params", OrderedDict())

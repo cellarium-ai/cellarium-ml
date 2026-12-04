@@ -16,7 +16,7 @@ from lightning.pytorch.strategies import DDPStrategy
 
 from cellarium.ml.core.datamodule import CellariumAnnDataDataModule
 from cellarium.ml.models.model import CellariumModel
-from cellarium.ml.models.onepass_mean_var_std import OnePassMeanVarStd
+from cellarium.ml.models.onepass_mean_var_std import GroupedMinibatch, OnePassMeanVarStd, SparseFormatCheck
 from cellarium.ml.utilities.testing import (
     assert_arrays_equal,
     assert_columns_and_array_lengths_equal,
@@ -65,10 +65,15 @@ class HVGSeuratV3(CellariumModel):
     batch, ranks genes, and writes ``self.hvg_dfs`` (and optionally a CSV
     file at ``output_path``).
 
-    Both epochs use only sums of positive terms or of shifted values, so the accumulators can be float32
+    Both epochs use only sums of nonnegative terms (deviations from means), so the accumulators can be float32
     (see ``accumulator_dtype``) with little loss of accuracy.
 
-    The given statistics must be those of the raw counts that this model is trained on (with only
+    ``x_ng`` can be dense, or sparse (a CSR or COO tensor in canonical format, with no
+    :class:`~cellarium.ml.transforms.Densify` in front of the model), which is much faster: both epochs then sum
+    over the stored entries, and add the known contribution of the zeros (a zero is never clipped). See
+    :class:`OnePassMeanVarStd`.
+
+    The given statistics must be those of the raw counts that this model is trained on (with no transforms but
     :class:`~cellarium.ml.transforms.Densify` in front of it), of the same genes. They are per batch, with the same
     batches as this model, or, if this model has a single batch (``n_batch=1``), of any batches (which are then
     pooled). The model can not check what the statistics were computed from: statistics of normalized counts give
@@ -121,6 +126,7 @@ class HVGSeuratV3(CellariumModel):
     """
 
     _VALID_FLAVORS = frozenset({"seurat_v3", "seurat_v3_paper"})
+    accepts_sparse_x_ng = True
 
     def __init__(
         self,
@@ -145,7 +151,6 @@ class HVGSeuratV3(CellariumModel):
         # the statistics of epoch 0 (this also checks accumulator_dtype)
         self.onepass = OnePassMeanVarStd(
             var_names_g=var_names_g,
-            algorithm="shifted_data",
             n_batch=n_batch,
             output_path=None,
             accumulator_dtype=accumulator_dtype,
@@ -190,7 +195,7 @@ class HVGSeuratV3(CellariumModel):
         # and the checkpoint is not kept with the model's hyperparameters)
         self.onepass_checkpoint = onepass_checkpoint
         if onepass is not None:
-            if self.onepass.x_sums_bg.device.type == "meta":
+            if self.onepass.x_mean_bg.device.type == "meta":
                 raise ValueError(
                     "onepass can not be given to a model that is built on the meta device (as the command line "
                     "builds it): pass onepass_checkpoint instead."
@@ -212,6 +217,8 @@ class HVGSeuratV3(CellariumModel):
         # Epoch-1 buffer: shape (n_batch, n_vars), the sum over cells of (clipped count - batch mean) ** 2
         self.clipped_sq_dev_sum_bg: torch.Tensor
         self.register_buffer("clipped_sq_dev_sum_bg", torch.zeros(n_batch, n_vars, dtype=dtype))
+        # the format of sparse counts in epoch 1 (epoch 0 is checked by self.onepass)
+        self.format_check = SparseFormatCheck(type(self).__name__)
 
         # Dummy parameter so Lightning treats this as a trainable module
         self._dummy_param = torch.nn.Parameter(torch.empty(()))
@@ -225,6 +232,8 @@ class HVGSeuratV3(CellariumModel):
         elif not self._moments_given:
             self.onepass.reset_parameters()
         # (statistics given as `onepass` were put in self.onepass when the model was built, and stay there)
+        self.onepass.format_check.reset()
+        self.format_check.reset()
         self.mean_bg.zero_()
         self.clip_val_bg.zero_()
         self.reg_std_bg.zero_()
@@ -266,11 +275,6 @@ class HVGSeuratV3(CellariumModel):
                 "batch_index_n from your dataloader batch_keys."
             )
 
-        if batch_index_n is None:
-            batch_index_n = torch.zeros(x_ng.shape[0], dtype=torch.long, device=x_ng.device)
-        else:
-            batch_index_n = batch_index_n.long()  # needed for scatter_add_
-
         if self._phase == 0:
             self.onepass(x_ng=x_ng, var_names_g=var_names_g, batch_index_n=batch_index_n)
         elif self._phase == 1:
@@ -282,15 +286,17 @@ class HVGSeuratV3(CellariumModel):
 
         return {}
 
-    def _accumulate_epoch1(self, x_ng: torch.Tensor, batch_idx_n: torch.Tensor) -> None:
-        x_ng = x_ng.to(self.clipped_sq_dev_sum_bg.dtype)
-        # Per-cell clip value and batch mean: shape (n_cells, n_vars)
-        x_clipped_ng = torch.minimum(x_ng, self.clip_val_bg[batch_idx_n])
-        dev_ng = x_clipped_ng - self.mean_bg[batch_idx_n]
-        idx_exp_ng = batch_idx_n.unsqueeze(1).expand_as(dev_ng)
-        sq_dev_contrib_bg = torch.zeros_like(self.clipped_sq_dev_sum_bg)
-        sq_dev_contrib_bg.scatter_add_(0, idx_exp_ng, dev_ng**2)
-        self.clipped_sq_dev_sum_bg = self.clipped_sq_dev_sum_bg + sq_dev_contrib_bg
+    def _accumulate_epoch1(self, x_ng: torch.Tensor, batch_index_n: torch.Tensor | None) -> None:
+        """Add the squared deviations of the clipped counts from their batch's mean."""
+        if x_ng.shape[0] == 0:
+            return
+        chunk = GroupedMinibatch(x_ng, batch_index_n, self.n_batch, self.clipped_sq_dev_sum_bg.dtype, self.format_check)
+        mean_pg = self.mean_bg[chunk.present_p]
+        clip_val_pg = self.clip_val_bg[chunk.present_p]
+        dev = torch.minimum(chunk.values, chunk.at_values(clip_val_pg)) - chunk.at_values(mean_pg)
+        # the clip values are nonnegative (or infinite), so a zero is not clipped
+        sq_dev_pg = chunk.sum_squares_pg(dev, -mean_pg)
+        self.clipped_sq_dev_sum_bg = self.clipped_sq_dev_sum_bg.index_add(0, chunk.present_p, sq_dev_pg)
 
     def on_train_start(self, trainer: pl.Trainer) -> None:
         """
@@ -311,10 +317,12 @@ class HVGSeuratV3(CellariumModel):
         After phase 1, reduce buffers and compute hvg_df.
         """
         if self._phase == 0:
+            self.onepass.format_check.raise_if_failed()
             if trainer.world_size > 1:
                 self.onepass.merge_across_processes()
             self._finish_moments(trainer)
         elif self._phase == 1:
+            self.format_check.raise_if_failed()
             self._finish_epoch1(trainer)
 
     def _finish_moments(self, trainer: pl.Trainer) -> None:

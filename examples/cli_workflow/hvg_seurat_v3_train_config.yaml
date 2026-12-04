@@ -72,8 +72,7 @@ trainer:
   model_registry: null
 model:
   cpu_transforms: null
-  transforms:
-    - cellarium.ml.transforms.Densify
+  transforms: null
   model:
     class_path: cellarium.ml.models.HVGSeuratV3
     init_args:
