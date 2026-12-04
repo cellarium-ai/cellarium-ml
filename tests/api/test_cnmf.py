@@ -2,23 +2,28 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import os
+import sys
 
 import matplotlib
 
 matplotlib.use("Agg")
 
+import lightning.pytorch as pl
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import torch
+import yaml
 
+from cellarium.ml import CellariumModule
 from cellarium.ml.api import NMFOutput
 from cellarium.ml.api._data_transforms import OnePassRecipe, fit_or_reuse
 from cellarium.ml.api.cellariumdata import CellariumData
 from cellarium.ml.api.tools import cnmf, pca
+from cellarium.ml.cli import main
 from cellarium.ml.models import OnlineNonNegativeMatrixFactorization
 from cellarium.ml.models.ols import StreamingOrdinaryLeastSquares
-from cellarium.ml.transforms import NormalizeTotal, ZScore
+from cellarium.ml.transforms import Densify, DivideByScale, Filter, NormalizeTotal, ZScore
 
 from .conftest import _make_h5ad_files
 
@@ -132,6 +137,32 @@ def test_cnmf_preprocesses_the_counts_like_cnmf(trained):
     batch = one_batch(output)
     expected = counts[:, :N_HVG] / (std_g[:N_HVG] + 1e-4)
     assert np.allclose(batch["x_ng"].numpy(), expected, rtol=1e-4)
+
+
+def test_cnmf_trains_the_encoder(tmp_path, monkeypatch):
+    """The encoder that warm-starts the solver is trained (by an optimizer), not left at its initialization."""
+    cnmf_module = sys.modules[cnmf.__module__]  # the module, which `tools` shadows with the function
+    before: list[torch.Tensor] = []
+    fit_and_register = cnmf_module.fit_and_register
+
+    class RecordEncoder(pl.Callback):
+        # after configure_model, which initializes the parameters
+        def on_train_start(self, trainer, pl_module):
+            before.extend(p.detach().clone() for p in pl_module.model.encoder.parameters())
+
+    def spy(cdata, trainer, module, key, **kwargs):
+        trainer.callbacks.append(RecordEncoder())
+        return fit_and_register(cdata, trainer, module, key, **kwargs)
+
+    monkeypatch.setattr(cnmf_module, "fit_and_register", spy)
+    cdata = make_cdata(tmp_path)
+    cdata.hvg = hvg_names(cdata)
+    output = train(cdata, k_values=2, n_replicates=2)
+
+    after = [p.detach().cpu() for p in output.model.encoder.parameters()]
+    assert before and len(before) == len(after)
+    assert any(not torch.equal(b.cpu(), a) for b, a in zip(before, after))
+    assert output.nmf_module.hparams["optim_fn"] is torch.optim.Adam
 
 
 def test_cnmf_warns_and_uses_all_genes_without_hvgs(tmp_path):
@@ -634,3 +665,109 @@ def test_from_checkpoints_rejects_different_genes(tmp_path):
 def test_from_checkpoints_needs_checkpoints(trained):
     with pytest.raises(ValueError, match="must not be empty"):
         NMFOutput.from_checkpoints([], trained[0])
+
+
+# ---- training from the command line ----
+
+
+def cli_config(cdata: CellariumData, output_dir, **kwargs):
+    return cnmf.cli_config(
+        cdata,
+        K_VALUES,
+        n_replicates=N_REPLICATES,
+        latent_dim=8,
+        max_epochs=2,
+        accelerator="cpu",
+        output_dir=str(output_dir),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("source", ["h5ad", "deltacells"])
+def test_cli_config_writes_a_config_that_the_command_trains_as_cnmf_would(tmp_path, source, request, capsys):
+    if source == "h5ad":
+        cdata = make_cdata(tmp_path / "data")
+    else:
+        uri, kwargs = request.getfixturevalue("deltacells_uri"), request.getfixturevalue("deltacells_kwargs")
+        cdata = CellariumData(deltacells_uri=uri, deltacells_kwargs=kwargs, batch_size=5)
+    hvg = list(cdata.var.index[:-1])
+    cdata.hvg = hvg
+    run_dir = tmp_path / "run"
+
+    job = cli_config(cdata, run_dir)
+
+    assert job.config_path == str(run_dir / "config.yaml")
+    assert job.command.endswith(f" amortized_nmf fit --config {job.config_path}")
+    assert job.command in capsys.readouterr().out
+    # the statistics and the genes are read from the session saved next to the config, not written into it
+    text = (run_dir / "config.yaml").read_text()
+    assert text.count("!CheckpointLoader") == 2 and text.count("!FileLoader") == 1
+    assert hvg[0] not in text
+    assert sorted(path.name for path in run_dir.iterdir()) == ["config.yaml", "session"]  # nothing is trained yet
+
+    main(["amortized_nmf", "fit", "--config", job.config_path])
+
+    # the module trained by the command is the one that cnmf trains
+    module = CellariumModule.load_from_checkpoint(job.checkpoint_path, map_location="cpu")
+    gene_filter, (densify, divide) = module.cpu_transforms[0], module.transforms
+    assert len(module.cpu_transforms) == 1 and isinstance(gene_filter, Filter)
+    assert list(gene_filter.filter_list) == hvg
+    assert isinstance(densify, Densify) and isinstance(divide, DivideByScale)
+    std_g = fit_or_reuse(cdata, OnePassRecipe(normalize_total=False), "cpu").module.model.std_g
+    assert torch.allclose(divide.scale_g, std_g.float())
+    assert module.hparams["optim_fn"] is torch.optim.Adam and module.hparams["optim_kwargs"] == {"lr": 1e-3}
+    model = module.model
+    assert model.k_values == K_VALUES and model.r == N_REPLICATES
+    assert list(model.var_names_g) == hvg
+    assert model.n_batches_per_epoch == -(-cdata.n_obs // cdata.datamodule.batch_size)
+
+    output = NMFOutput.from_checkpoints([job.checkpoint_path], cdata)
+    assert output.k_values == K_VALUES
+
+
+def test_cli_config_reads_the_data_with_the_workers_of_the_cellarium_data(tmp_path):
+    cdata = make_cdata(tmp_path / "data", datamodule_num_workers=3)
+    cdata.hvg = hvg_names(cdata)
+    job = cli_config(cdata, tmp_path / "run")
+    with open(job.config_path) as config_file:
+        data = yaml.load(config_file, Loader=_TagsIgnored)["data"]
+    assert (data["num_workers"], data["prefetch_factor"], data["persistent_workers"]) == (3, 2, True)
+
+
+class _TagsIgnored(yaml.SafeLoader):
+    """Reads a config without loading what its tags (``!CheckpointLoader``, ...) refer to."""
+
+
+_TagsIgnored.add_multi_constructor("!", lambda loader, suffix, node: None)
+
+
+def test_cli_config_refuses_a_view_before_reading_the_data(tmp_path, fits):
+    cdata = make_cdata(tmp_path / "data")
+    with pytest.raises(ValueError, match="cannot read the cells of a view"):
+        cli_config(cdata[np.arange(10)], tmp_path / "run")
+    assert not fits
+    assert not (tmp_path / "run").exists()
+
+
+def test_cli_config_replaces_only_a_run_directory(tmp_path):
+    cdata = make_cdata(tmp_path / "data")
+    cdata.hvg = hvg_names(cdata)
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "notes.txt").write_text("mine")
+    for overwrite in (False, True):
+        with pytest.raises(FileExistsError):
+            cli_config(cdata, other, overwrite=overwrite)
+    assert (other / "notes.txt").exists()
+
+    cli_config(cdata, tmp_path / "run")
+    with pytest.raises(FileExistsError, match="overwrite=True"):
+        cli_config(cdata, tmp_path / "run")
+    cli_config(cdata, tmp_path / "run", overwrite=True)
+
+
+def test_cli_config_raises_if_the_command_would_reject_the_config(tmp_path):
+    cdata = make_cdata(tmp_path / "data")
+    cdata.hvg = hvg_names(cdata)
+    with pytest.raises(ValueError, match="rejects the config"):
+        cli_config(cdata, tmp_path / "run", amortized_kwargs={"no_such_argument": 1})
