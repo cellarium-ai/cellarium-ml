@@ -2,23 +2,29 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import os
+import sys
 
 import matplotlib
 
 matplotlib.use("Agg")
 
+import lightning.pytorch as pl
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import torch
+import yaml
 
+from cellarium.ml import CellariumModule
 from cellarium.ml.api import NMFOutput
 from cellarium.ml.api._data_transforms import OnePassRecipe, fit_or_reuse
 from cellarium.ml.api.cellariumdata import CellariumData
 from cellarium.ml.api.tools import cnmf, pca
+from cellarium.ml.api.tools.cnmf import _shard_sample
+from cellarium.ml.cli import main
 from cellarium.ml.models import OnlineNonNegativeMatrixFactorization
 from cellarium.ml.models.ols import StreamingOrdinaryLeastSquares
-from cellarium.ml.transforms import NormalizeTotal, ZScore
+from cellarium.ml.transforms import Densify, DivideByScale, Filter, NormalizeTotal, ZScore
 
 from .conftest import _make_h5ad_files
 
@@ -132,6 +138,32 @@ def test_cnmf_preprocesses_the_counts_like_cnmf(trained):
     batch = one_batch(output)
     expected = counts[:, :N_HVG] / (std_g[:N_HVG] + 1e-4)
     assert np.allclose(batch["x_ng"].numpy(), expected, rtol=1e-4)
+
+
+def test_cnmf_trains_the_encoder(tmp_path, monkeypatch):
+    """The encoder that warm-starts the solver is trained (by an optimizer), not left at its initialization."""
+    cnmf_module = sys.modules[cnmf.__module__]  # the module, which `tools` shadows with the function
+    before: list[torch.Tensor] = []
+    fit_and_register = cnmf_module.fit_and_register
+
+    class RecordEncoder(pl.Callback):
+        # after configure_model, which initializes the parameters
+        def on_train_start(self, trainer, pl_module):
+            before.extend(p.detach().clone() for p in pl_module.model.encoder.parameters())
+
+    def spy(cdata, trainer, module, key, **kwargs):
+        trainer.callbacks.append(RecordEncoder())
+        return fit_and_register(cdata, trainer, module, key, **kwargs)
+
+    monkeypatch.setattr(cnmf_module, "fit_and_register", spy)
+    cdata = make_cdata(tmp_path)
+    cdata.hvg = hvg_names(cdata)
+    output = train(cdata, k_values=2, n_replicates=2)
+
+    after = [p.detach().cpu() for p in output.model.encoder.parameters()]
+    assert before and len(before) == len(after)
+    assert any(not torch.equal(b.cpu(), a) for b, a in zip(before, after))
+    assert output.nmf_module.hparams["optim_fn"] is torch.optim.Adam
 
 
 def test_cnmf_warns_and_uses_all_genes_without_hvgs(tmp_path):
@@ -268,6 +300,47 @@ def test_reconstruction_error_of_the_k_that_have_a_consensus(output):
 def test_reconstruction_error_needs_a_consensus(output):
     with pytest.raises(RuntimeError, match="compute_consensus_factors"):
         output.calculate_reconstruction_error(accelerator="cpu")
+
+
+def test_reconstruction_error_from_a_fraction_of_the_cells_scales_the_error_of_a_shard_sample(output):
+    output.compute_consensus_factors(density_threshold=1.0)
+    sample, scale = _shard_sample(output.cdata, 0.5)
+    assert sample.n_obs == N_CELLS // 2 and scale == pytest.approx(2.0)  # one of the two shards
+    of_the_sample = output.calculate_reconstruction_error(cdata=sample, accelerator="cpu")
+
+    estimate = output.calculate_reconstruction_error(accelerator="cpu", reconstruction_estimation_cell_fraction=0.5)
+    assert estimate == pytest.approx({k: scale * error for k, error in of_the_sample.items()})
+    assert output.reconstruction_error is estimate
+
+
+def test_a_shard_sample_is_of_whole_shards_and_the_same_on_every_call(tmp_path):
+    cdata = make_cdata(tmp_path, n_files=10)  # 10 shards of 10 cells
+    sample, scale = _shard_sample(cdata, 0.3)
+    positions = sample.root_indices
+    shard_n = positions // 10
+    assert len(np.unique(shard_n)) == 3 and len(positions) == 30
+    assert scale == pytest.approx(N_CELLS / 30)
+    np.testing.assert_array_equal(_shard_sample(cdata, 0.3)[0].root_indices, positions)
+
+    assert _shard_sample(cdata, 0.01)[0].n_obs == 10  # at least one shard
+    assert _shard_sample(cdata, 1.0) == (cdata, 1.0)
+
+
+def test_a_shard_sample_of_a_view_draws_the_cells_of_the_view_shard_by_shard(tmp_path):
+    cdata = make_cdata(tmp_path, n_files=10)
+    view = cdata[np.arange(0, N_CELLS, 3)]  # cells in every shard, and not the same number in each
+    sample, scale = _shard_sample(view, 0.5)
+    drawn = np.unique(sample.root_indices // 10)
+    assert len(drawn) == 5
+    # every cell of the view in a drawn shard, and no other
+    np.testing.assert_array_equal(sample.root_indices, view.root_indices[np.isin(view.root_indices // 10, drawn)])
+    assert scale == pytest.approx(view.n_obs / sample.n_obs)
+
+
+def test_a_shard_sample_of_cells_in_memory_draws_them_one_by_one(tmp_path):
+    ram = make_cdata(tmp_path).to_ram()  # one shard
+    sample, scale = _shard_sample(ram, 0.3)
+    assert sample.n_obs == 30 and scale == pytest.approx(N_CELLS / 30)
 
 
 def test_the_k_selection_plot_covers_the_k_with_both(output):
@@ -452,6 +525,27 @@ def test_maximal_stability_k_selection_keeps_the_best_consensus_of_every_k(outpu
     assert len(plt.get_fignums()) == 1
 
 
+def test_the_k_selection_plots_can_estimate_the_error_from_a_fraction_of_the_cells(output):
+    output.default_k_selection_plot(accelerator="cpu", reconstruction_estimation_cell_fraction=0.5)
+    assert sorted(output.reconstruction_error) == K_VALUES
+    output.maximal_stability_k_selection_plot(
+        density_threshold_limits=(0.05, 0.9),
+        local_neighborhood_size=0.5,
+        accelerator="cpu",
+        reconstruction_estimation_cell_fraction=0.5,
+    )
+    assert sorted(output.reconstruction_error) == K_VALUES
+    assert len(plt.get_fignums()) == 2
+
+
+@pytest.mark.parametrize("fraction", [0.0, -0.5, 1.5])
+def test_the_fraction_of_the_cells_is_checked_before_the_consensus(output, fraction):
+    for select in (output.default_k_selection, output.maximal_stability_k_selection):
+        with pytest.raises(ValueError, match="reconstruction_estimation_cell_fraction"):
+            select(accelerator="cpu", reconstruction_estimation_cell_fraction=fraction)
+        assert output._consensus == {}
+
+
 def test_maximal_stability_k_selection_errors_name_the_k(output):
     with pytest.raises(ValueError, match="k=2: No density threshold"):
         output.maximal_stability_k_selection(
@@ -634,3 +728,109 @@ def test_from_checkpoints_rejects_different_genes(tmp_path):
 def test_from_checkpoints_needs_checkpoints(trained):
     with pytest.raises(ValueError, match="must not be empty"):
         NMFOutput.from_checkpoints([], trained[0])
+
+
+# ---- training from the command line ----
+
+
+def cli_config(cdata: CellariumData, output_dir, **kwargs):
+    return cnmf.cli_config(
+        cdata,
+        K_VALUES,
+        n_replicates=N_REPLICATES,
+        latent_dim=8,
+        max_epochs=2,
+        accelerator="cpu",
+        output_dir=str(output_dir),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("source", ["h5ad", "deltacells"])
+def test_cli_config_writes_a_config_that_the_command_trains_as_cnmf_would(tmp_path, source, request, capsys):
+    if source == "h5ad":
+        cdata = make_cdata(tmp_path / "data")
+    else:
+        uri, kwargs = request.getfixturevalue("deltacells_uri"), request.getfixturevalue("deltacells_kwargs")
+        cdata = CellariumData(deltacells_uri=uri, deltacells_kwargs=kwargs, batch_size=5)
+    hvg = list(cdata.var.index[:-1])
+    cdata.hvg = hvg
+    run_dir = tmp_path / "run"
+
+    job = cli_config(cdata, run_dir)
+
+    assert job.config_path == str(run_dir / "config.yaml")
+    assert job.command.endswith(f" amortized_nmf fit --config {job.config_path}")
+    assert job.command in capsys.readouterr().out
+    # the statistics and the genes are read from the session saved next to the config, not written into it
+    text = (run_dir / "config.yaml").read_text()
+    assert text.count("!CheckpointLoader") == 2 and text.count("!FileLoader") == 1
+    assert hvg[0] not in text
+    assert sorted(path.name for path in run_dir.iterdir()) == ["config.yaml", "session"]  # nothing is trained yet
+
+    main(["amortized_nmf", "fit", "--config", job.config_path])
+
+    # the module trained by the command is the one that cnmf trains
+    module = CellariumModule.load_from_checkpoint(job.checkpoint_path, map_location="cpu")
+    gene_filter, (densify, divide) = module.cpu_transforms[0], module.transforms
+    assert len(module.cpu_transforms) == 1 and isinstance(gene_filter, Filter)
+    assert list(gene_filter.filter_list) == hvg
+    assert isinstance(densify, Densify) and isinstance(divide, DivideByScale)
+    std_g = fit_or_reuse(cdata, OnePassRecipe(normalize_total=False), "cpu").module.model.std_g
+    assert torch.allclose(divide.scale_g, std_g.float())
+    assert module.hparams["optim_fn"] is torch.optim.Adam and module.hparams["optim_kwargs"] == {"lr": 1e-3}
+    model = module.model
+    assert model.k_values == K_VALUES and model.r == N_REPLICATES
+    assert list(model.var_names_g) == hvg
+    assert model.n_batches_per_epoch == -(-cdata.n_obs // cdata.datamodule.batch_size)
+
+    output = NMFOutput.from_checkpoints([job.checkpoint_path], cdata)
+    assert output.k_values == K_VALUES
+
+
+def test_cli_config_reads_the_data_with_the_workers_of_the_cellarium_data(tmp_path):
+    cdata = make_cdata(tmp_path / "data", datamodule_num_workers=3)
+    cdata.hvg = hvg_names(cdata)
+    job = cli_config(cdata, tmp_path / "run")
+    with open(job.config_path) as config_file:
+        data = yaml.load(config_file, Loader=_TagsIgnored)["data"]
+    assert (data["num_workers"], data["prefetch_factor"], data["persistent_workers"]) == (3, 2, True)
+
+
+class _TagsIgnored(yaml.SafeLoader):
+    """Reads a config without loading what its tags (``!CheckpointLoader``, ...) refer to."""
+
+
+_TagsIgnored.add_multi_constructor("!", lambda loader, suffix, node: None)
+
+
+def test_cli_config_refuses_a_view_before_reading_the_data(tmp_path, fits):
+    cdata = make_cdata(tmp_path / "data")
+    with pytest.raises(ValueError, match="cannot read the cells of a view"):
+        cli_config(cdata[np.arange(10)], tmp_path / "run")
+    assert not fits
+    assert not (tmp_path / "run").exists()
+
+
+def test_cli_config_replaces_only_a_run_directory(tmp_path):
+    cdata = make_cdata(tmp_path / "data")
+    cdata.hvg = hvg_names(cdata)
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "notes.txt").write_text("mine")
+    for overwrite in (False, True):
+        with pytest.raises(FileExistsError):
+            cli_config(cdata, other, overwrite=overwrite)
+    assert (other / "notes.txt").exists()
+
+    cli_config(cdata, tmp_path / "run")
+    with pytest.raises(FileExistsError, match="overwrite=True"):
+        cli_config(cdata, tmp_path / "run")
+    cli_config(cdata, tmp_path / "run", overwrite=True)
+
+
+def test_cli_config_raises_if_the_command_would_reject_the_config(tmp_path):
+    cdata = make_cdata(tmp_path / "data")
+    cdata.hvg = hvg_names(cdata)
+    with pytest.raises(ValueError, match="rejects the config"):
+        cli_config(cdata, tmp_path / "run", amortized_kwargs={"no_such_argument": 1})

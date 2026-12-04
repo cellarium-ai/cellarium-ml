@@ -17,10 +17,21 @@ from tqdm.auto import tqdm
 from cellarium.ml import CellariumModule, CellariumPipeline
 from cellarium.ml.api import _cnmf_consensus as cc
 from cellarium.ml.api import _cnmf_plots as plots
+from cellarium.ml.api._cli_config import (
+    CLIConfig,
+    Component,
+    HighlyVariableGeneNames,
+    ModuleValue,
+    TrainingSpec,
+    with_cli_config,
+    write_cli_config,
+)
 from cellarium.ml.api._data_transforms import RAW_COUNTS, TPM, fit_or_reuse
 from cellarium.ml.api._obsm_storage import ObsmWriter
+from cellarium.ml.api._view_collections import RamCollection, unwrap_collection
 from cellarium.ml.api.cellariumdata import CellariumData, _device_of, fit_and_register
 from cellarium.ml.api.utils import LossHistory, PreciseProgressBar, release_memory_after, resolve_device
+from cellarium.ml.callbacks import SaveFinalCheckpoint
 from cellarium.ml.models import AmortizedOnlineNonNegativeMatrixFactorization, OnlineNonNegativeMatrixFactorization
 from cellarium.ml.models.ols import StreamingOrdinaryLeastSquares
 from cellarium.ml.transforms import Densify, DivideByScale, Filter, NormalizeTotal, ZScore
@@ -35,16 +46,6 @@ _BYTES_PER_VALUE = 4  # float32
 _DENSE_COPIES = 4
 
 Accelerator = Literal["cpu", "mps", "cuda", "auto"]
-
-
-class _SaveFinalCheckpoint(pl.Callback):
-    """Save a checkpoint of the module to ``path`` when training completes."""
-
-    def __init__(self, path: str):
-        self.path = path
-
-    def on_train_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
-        trainer.save_checkpoint(self.path)
 
 
 def _is_nmf_model(model: object) -> bool:
@@ -96,6 +97,50 @@ def _shell_module(
     )
     module.configure_model()
     return module
+
+
+def _check_cell_fraction(fraction: float) -> None:
+    if not 0 < fraction <= 1:
+        raise ValueError(f"reconstruction_estimation_cell_fraction must be in (0, 1], got {fraction}.")
+
+
+def _shard_sample(cdata: CellariumData, fraction: float, seed: int = 0) -> tuple[CellariumData, float]:
+    """
+    A random sample of about ``fraction`` of the cells of ``cdata``, for estimating a sum over all of its cells from a
+    pass over fewer of them, and the factor that scales a sum over the sample to that estimate.
+
+    The sample is whole shards (the cells of ``cdata`` that lie in one shard of the data they are read from), drawn
+    uniformly without replacement, so that a pass over it reads only those shards: cells drawn one by one would be
+    scattered over nearly every shard, and cost nearly a full pass. Cells that are in memory have no shards to read, and
+    are drawn one by one. At least one shard is drawn, and with ``fraction=1`` (or if every shard is drawn) the sample
+    is ``cdata`` itself.
+
+    A sum ``Y`` over the ``N`` cells is estimated from the sum ``y`` over the ``n`` cells of the sample by the ratio
+    estimator ``N / n * y`` (``N`` times the mean of the sampled cells). It is consistent, with a bias of order one over
+    the number of shards drawn, and unlike the unbiased ``(shards / shards drawn) * y`` it does not become noisy when
+    the shards hold very different numbers of cells, as the shards of a view can.
+    """
+    _check_cell_fraction(fraction)
+
+    def n_drawn(total: int) -> int:
+        return max(1, round(fraction * total))
+
+    if fraction == 1:
+        return cdata, 1.0
+    rng = np.random.default_rng(seed)
+    collection = cdata.datamodule.dadc
+    if isinstance(unwrap_collection(collection), RamCollection):
+        positions = np.sort(rng.choice(cdata.n_obs, size=n_drawn(cdata.n_obs), replace=False))
+    else:
+        # the limits of a collection are the ends of its shards, in its own positions (for a view, of the groups of its
+        # cells that lie in one shard of the data it is a view of)
+        ends = np.asarray(collection.limits, dtype=np.int64)
+        starts = np.concatenate([[0], ends[:-1]])
+        shards = np.sort(rng.choice(len(ends), size=n_drawn(len(ends)), replace=False))
+        positions = np.concatenate([np.arange(starts[i], ends[i]) for i in shards])
+    if len(positions) == cdata.n_obs:
+        return cdata, 1.0
+    return cdata[positions], cdata.n_obs / len(positions)
 
 
 class NMFOutput:
@@ -255,7 +300,10 @@ class NMFOutput:
 
     @property
     def reconstruction_error(self) -> dict[int, float]:
-        """The reconstruction error of each k with a consensus, from :meth:`calculate_reconstruction_error`."""
+        """
+        The reconstruction error (summed over the cells) of each k with a consensus, from
+        :meth:`calculate_reconstruction_error`: an estimate, if that read a fraction of the cells.
+        """
         if self._rec_error is not None:
             return self._rec_error
         raise RuntimeError("Compute reconstruction error using calculate_reconstruction_error()")
@@ -378,23 +426,34 @@ class NMFOutput:
 
     @release_memory_after
     def calculate_reconstruction_error(
-        self, cdata: CellariumData | None = None, accelerator: Accelerator = "auto"
+        self,
+        cdata: CellariumData | None = None,
+        accelerator: Accelerator = "auto",
+        reconstruction_estimation_cell_fraction: float = 1.0,
     ) -> dict[int, float]:
         """
-        Calculate the reconstruction error of the consensus of each k, in a pass over the cells. The error is stored
-        in :attr:`reconstruction_error`.
+        Calculate the reconstruction error (summed over the cells) of the consensus of each k, in a pass over the cells
+        or, to save time, an estimate of it from a pass over a random fraction of them. The error is stored in
+        :attr:`reconstruction_error`.
 
         Args:
             cdata: The cells to read, by default :attr:`cdata`.
             accelerator: The accelerator for the pass, in ["cpu", "mps", "cuda", "auto"].
+            reconstruction_estimation_cell_fraction: The fraction of the cells to read, in (0, 1]. With 1 (the default)
+                every cell is read and the error is exact. With less, the pass reads a random sample of whole shards of
+                the data (about this fraction of them, and the same ones on every call, so that the errors of
+                different calls compare the same cells), and so takes about this fraction of the time; the error of
+                all the cells is estimated as their number times the mean error of the cells of the sample. Every k is
+                estimated from the same cells, so the noise of the sample largely cancels in the comparison of the k:
+                for choosing k, a few percent of a large dataset (``0.05`` of 100M cells is ~5M cells) is plenty.
 
         Returns:
             The reconstruction error of each k that has a consensus.
         """
         consensus = self.consensus
-        cdata = self._cells(cdata)
+        cells, scale = _shard_sample(self._cells(cdata), reconstruction_estimation_cell_fraction)
         rec_error = {k: 0.0 for k in consensus}
-        for batch in cdata.predict_batches(
+        for batch in cells.predict_batches(
             self.nmf_module, device=resolve_device(accelerator), desc="Reconstruction error"
         ):
             errors_keyed_by_k = self.model.reconstruction_error(
@@ -403,6 +462,7 @@ class NMFOutput:
             for k, error in errors_keyed_by_k.items():
                 rec_error[k] += error
 
+        rec_error = {k: error * scale for k, error in rec_error.items()}
         self._rec_error = rec_error
         return rec_error
 
@@ -562,25 +622,44 @@ class NMFOutput:
 
     # ---- choosing k ----
 
-    def default_k_selection(self, cdata: CellariumData | None = None, accelerator: Accelerator = "auto") -> None:
+    def default_k_selection(
+        self,
+        cdata: CellariumData | None = None,
+        accelerator: Accelerator = "auto",
+        reconstruction_estimation_cell_fraction: float = 1.0,
+    ) -> None:
         """
         Compute the stability and reconstruction error as a function of k, using the Kotliar default hyperparameters
         to run consensus (a density threshold of 0.5 and a local neighborhood size of 0.3). This computes the
-        consensus of every k, and so replaces those that were computed before, and then makes a pass over the cells.
+        consensus of every k, and so replaces those that were computed before, and then makes a pass over the cells
+        (or a fraction of them).
+
+        Args:
+            cdata: The cells to read for the reconstruction error, by default :attr:`cdata`.
+            accelerator: The accelerator for the pass, in ["cpu", "mps", "cuda", "auto"].
+            reconstruction_estimation_cell_fraction: The fraction of the cells to estimate the reconstruction error
+                from (see :meth:`calculate_reconstruction_error`), by default all of them.
         """
+        _check_cell_fraction(reconstruction_estimation_cell_fraction)
         self.compute_consensus_factors(
             k_values=None,
             density_threshold=_KOTLIAR_DENSITY_THRESHOLD,
             local_neighborhood_size=_KOTLIAR_LOCAL_NEIGHBORHOOD_SIZE,
         )
-        self.calculate_reconstruction_error(cdata, accelerator)
+        self.calculate_reconstruction_error(cdata, accelerator, reconstruction_estimation_cell_fraction)
 
-    def default_k_selection_plot(self, cdata: CellariumData | None = None, accelerator: Accelerator = "auto") -> None:
+    def default_k_selection_plot(
+        self,
+        cdata: CellariumData | None = None,
+        accelerator: Accelerator = "auto",
+        reconstruction_estimation_cell_fraction: float = 1.0,
+    ) -> None:
         """
         Make a k-selection plot with stability and reconstruction error curves as a function of k.
-        This uses the Kotliar default hyperparameters to run consensus (see :meth:`default_k_selection`).
+        This uses the Kotliar default hyperparameters to run consensus (see :meth:`default_k_selection`, which has the
+        arguments).
         """
-        self.default_k_selection(cdata, accelerator)
+        self.default_k_selection(cdata, accelerator, reconstruction_estimation_cell_fraction)
         self.k_selection_plot()
 
     def maximal_stability_k_selection(
@@ -591,12 +670,14 @@ class NMFOutput:
         max_tolerable_fraction_eliminated: float = 0.3,
         cdata: CellariumData | None = None,
         accelerator: Accelerator = "auto",
+        reconstruction_estimation_cell_fraction: float = 1.0,
     ) -> None:
         """
         Compute the stability and reconstruction error as a function of k. This uses the Kotliar default
         hyperparameter for local_neighborhood_size, but then makes the determination of density_threshold into an
         optimization problem, which it solves separately for each k. Arguably, this is an even better way to
-        ultimately choose k. The consensus of every k is replaced, and then there is a pass over the cells.
+        ultimately choose k. The consensus of every k is replaced, and then there is a pass over the cells (or a
+        fraction of them).
 
         Args:
             fast_or_exhaustive: Whether to use fast or exhaustive search for density thresholds.
@@ -606,7 +687,10 @@ class NMFOutput:
                 this fraction of NMF runs.
             cdata: The cells to read for the reconstruction error, by default :attr:`cdata`.
             accelerator: The accelerator for the pass, in ["cpu", "mps", "cuda", "auto"].
+            reconstruction_estimation_cell_fraction: The fraction of the cells to estimate the reconstruction error
+                from (see :meth:`calculate_reconstruction_error`), by default all of them.
         """
+        _check_cell_fraction(reconstruction_estimation_cell_fraction)
         for k in tqdm(self.k_values, desc="Searching for best density thresholds", unit="k"):
             try:
                 self._consensus[k] = cc.maximal_stability_consensus(
@@ -619,7 +703,7 @@ class NMFOutput:
             except ValueError as error:
                 raise ValueError(f"k={k}: {error}") from error
         self._rec_error = None
-        self.calculate_reconstruction_error(cdata, accelerator)
+        self.calculate_reconstruction_error(cdata, accelerator, reconstruction_estimation_cell_fraction)
 
     def maximal_stability_k_selection_plot(
         self,
@@ -629,6 +713,7 @@ class NMFOutput:
         max_tolerable_fraction_eliminated: float = 0.3,
         cdata: CellariumData | None = None,
         accelerator: Accelerator = "auto",
+        reconstruction_estimation_cell_fraction: float = 1.0,
     ) -> None:
         """
         Make a k-selection plot with stability and reconstruction error curves as a function of k, with the density
@@ -642,6 +727,7 @@ class NMFOutput:
             max_tolerable_fraction_eliminated=max_tolerable_fraction_eliminated,
             cdata=cdata,
             accelerator=accelerator,
+            reconstruction_estimation_cell_fraction=reconstruction_estimation_cell_fraction,
         )
         self.k_selection_plot()
 
@@ -699,12 +785,140 @@ class NMFOutput:
         return output
 
 
+_CHECKPOINT_NAME = "NMF.ckpt"
+
+
+def _cnmf_spec(
+    cdata: CellariumData,
+    k_values: int | Sequence[int],
+    n_replicates: int,
+    latent_dim: int,
+    max_epochs: int,
+    learning_rate: float,
+    amortized_kwargs: dict | None,
+    accelerator: Accelerator,
+) -> tuple[TrainingSpec, dict[str, Any]]:
+    """
+    The module that :func:`cnmf` trains, and the record of its configuration. The statistics of the raw counts are
+    computed in a pass over the data, unless they have been already.
+    """
+    ks = [k_values] if isinstance(k_values, int) else list(k_values)
+    if not ks or any(not isinstance(k, (int, np.integer)) or k < 1 for k in ks) or len(set(ks)) != len(ks):
+        raise ValueError(f"k_values must be distinct positive integers, got {k_values}.")
+    ks = sorted(int(k) for k in ks)
+
+    # the statistics of the raw counts, for dividing each gene by its standard deviation
+    recipe = RAW_COUNTS
+    onepass = fit_or_reuse(cdata, recipe, accelerator)
+    cpu_transforms: list[Component] = []
+    if cdata.hvg is None:
+        warnings.warn("cdata.hvg is not set, so cNMF uses all genes. See highly_variable_genes().", stacklevel=3)
+        var_names_g = cdata.datamodule.var_names_g
+    else:
+        cpu_transforms.append(Component(Filter, {"filter_list": HighlyVariableGeneNames(), "ordering": True}))
+        var_names_g = HighlyVariableGeneNames().resolve(cdata)
+
+    datamodule = cdata.datamodule
+    spec = TrainingSpec(
+        subcommand="amortized_nmf",
+        cpu_transforms=cpu_transforms,
+        transforms=[
+            Component(Densify),
+            # the statistics are those of all genes: DivideByScale picks the genes it is given
+            Component(
+                DivideByScale,
+                {
+                    "scale_g": ModuleValue.of(cdata, onepass, "model.std_g"),
+                    "var_names_g": ModuleValue.of(cdata, onepass, "model.var_names_g"),
+                    "eps": 1e-4,
+                },
+            ),
+        ],
+        model=Component(
+            AmortizedOnlineNonNegativeMatrixFactorization,
+            {"k_values": ks, "r": n_replicates, "latent_dim": latent_dim, **(amortized_kwargs or {})},
+        ),
+        linked_init_args={
+            "var_names_g": var_names_g,
+            "total_n_cells": datamodule.n_train,
+            "batch_size": datamodule.batch_size,
+        },
+        # the encoder, whose loadings warm-start the solver of each minibatch, is trained by gradient descent
+        optim_fn=torch.optim.Adam,
+        optim_kwargs={"lr": learning_rate},
+        max_epochs=max_epochs,
+        checkpoint_name=_CHECKPOINT_NAME,
+        after_training=(
+            "from cellarium.ml.api import NMFOutput\noutput = NMFOutput.from_checkpoints([{checkpoint!r}], cdata)"
+        ),
+    )
+    config = {
+        "k_values": ks,
+        "n_replicates": n_replicates,
+        "latent_dim": latent_dim,
+        "max_epochs": max_epochs,
+        "learning_rate": learning_rate,
+        "std_statistics": recipe.fingerprint(),
+    }
+    return spec, config
+
+
+def cnmf_cli_config(
+    cdata: CellariumData,
+    k_values: int | Sequence[int],
+    n_replicates: int = 100,
+    latent_dim: int = 256,
+    max_epochs: int = 20,
+    learning_rate: float = 1e-3,
+    amortized_kwargs: dict | None = None,
+    accelerator: Accelerator = "auto",
+    *,
+    output_dir: str,
+    overwrite: bool = False,
+) -> CLIConfig:
+    """
+    Instead of training as :func:`cnmf` does (with the same arguments), write the run directory ``output_dir`` with a
+    config for training the same model from the command line, for a long run (for example in tmux), and print the
+    command that trains it. Called as ``cnmf.cli_config(...)``.
+
+    What the model takes from the data is computed here as :func:`cnmf` computes it (the standard deviations of the
+    genes, in a pass over the data unless an earlier call has computed them), and ``cdata`` is then saved (see
+    :meth:`CellariumData.save`) in ``output_dir/session``, from which the config reads those values and the highly
+    variable genes. The config is checked as the command checks it (which reads one cell of the data). When the
+    command is done, the trained model is ``output_dir/NMF.ckpt``, for :meth:`NMFOutput.from_checkpoints`.
+
+    Args:
+        cdata: The cells to train on. Not a view (write the cells of a view to a dataset of their own first, see
+            :meth:`CellariumData.to_deltacells`).
+        k_values, n_replicates, latent_dim, max_epochs, learning_rate, amortized_kwargs: As for :func:`cnmf`.
+        accelerator: The accelerator for the pass over the data here, and for training, in
+            ["cpu", "mps", "cuda", "auto"].
+        output_dir: The run directory, which must be empty or not exist (unless ``overwrite``).
+        overwrite: Replace the run directory, if it is one that was written here (it has a ``config.yaml``).
+
+    Returns:
+        A :class:`~cellarium.ml.api._cli_config.CLIConfig` with the paths of the config and the checkpoint, and the
+        command.
+    """
+    return write_cli_config(
+        cdata,
+        output_dir,
+        lambda: _cnmf_spec(
+            cdata, k_values, n_replicates, latent_dim, max_epochs, learning_rate, amortized_kwargs, accelerator
+        )[0],
+        accelerator=accelerator,
+        overwrite=overwrite,
+    )
+
+
+@with_cli_config(cnmf_cli_config)
 def cnmf(
     cdata: CellariumData,
     k_values: int | Sequence[int],
     n_replicates: int = 100,
     latent_dim: int = 256,
     max_epochs: int = 20,
+    learning_rate: float = 1e-3,
     amortized_kwargs: dict | None = None,
     key_added: str = "cnmf",
     checkpoint_dir: str | None = None,
@@ -727,6 +941,8 @@ def cnmf(
         latent_dim: The dimension of the latent space of the encoder that predicts the loadings.
         max_epochs: Maximum number of training epochs (a fallback; training usually stops earlier, when the
             model's convergence criteria are met).
+        learning_rate: The learning rate of the Adam optimizer that trains the encoder, whose predicted loadings
+            warm-start the solver of each minibatch.
         amortized_kwargs: Additional keyword arguments passed to
             :class:`~cellarium.ml.models.AmortizedOnlineNonNegativeMatrixFactorization`, for example the stopping
             thresholds. For advanced use.
@@ -748,59 +964,23 @@ def cnmf(
         When training completes, the sufficient statistics that only training uses (``A_{k}_rkk`` and ``B_{k}_rkg``,
         the latter as large as the factors) are released from the stored module, which then cannot be trained further.
         An interrupted module keeps them.
+
+        To train the same model from the command line instead (for a long run), write a config with
+        :func:`cnmf.cli_config <cnmf_cli_config>`, which takes the same arguments.
     """
-    ks = [k_values] if isinstance(k_values, int) else list(k_values)
-    if not ks or any(not isinstance(k, (int, np.integer)) or k < 1 for k in ks) or len(set(ks)) != len(ks):
-        raise ValueError(f"k_values must be distinct positive integers, got {k_values}.")
-    ks = sorted(int(k) for k in ks)
-
-    # the statistics of the raw counts, for dividing each gene by its standard deviation
-    recipe = RAW_COUNTS
-    onepass_model = fit_or_reuse(cdata, recipe, accelerator).module.model
-    cpu_transforms: list[torch.nn.Module] = []
-    if cdata.hvg is None:
-        warnings.warn("cdata.hvg is not set, so cNMF uses all genes. See highly_variable_genes().", stacklevel=2)
-        var_names_g = cdata.datamodule.var_names_g
-    else:
-        gene_filter = Filter(filter_list=cdata.hvg.index[cdata.hvg].tolist(), ordering=True)
-        cpu_transforms.append(gene_filter)
-        var_names_g = gene_filter.filter_list
-
-    datamodule = cdata.datamodule
-    module = CellariumModule(
-        cpu_transforms=cpu_transforms or None,
-        transforms=[
-            Densify(),
-            # the statistics are those of all genes: DivideByScale picks the genes it is given
-            DivideByScale(scale_g=onepass_model.std_g, var_names_g=onepass_model.var_names_g, eps=1e-4),
-        ],
-        model=AmortizedOnlineNonNegativeMatrixFactorization(
-            var_names_g=var_names_g,
-            k_values=ks,
-            r=n_replicates,
-            latent_dim=latent_dim,
-            total_n_cells=datamodule.n_train,
-            batch_size=datamodule.batch_size,
-            **(amortized_kwargs or {}),
-        ),
+    spec, config = _cnmf_spec(
+        cdata, k_values, n_replicates, latent_dim, max_epochs, learning_rate, amortized_kwargs, accelerator
     )
-
-    config = {
-        "k_values": ks,
-        "n_replicates": n_replicates,
-        "latent_dim": latent_dim,
-        "max_epochs": max_epochs,
-        "std_statistics": recipe.fingerprint(),
-    }
+    module = spec.build_module(cdata)
     loss_history = LossHistory()
     callbacks: list[pl.Callback] = [PreciseProgressBar()]
     if checkpoint_dir is not None:
         os.makedirs(checkpoint_dir, exist_ok=True)
-        callbacks.append(_SaveFinalCheckpoint(os.path.join(checkpoint_dir, "NMF.ckpt")))
+        callbacks.append(SaveFinalCheckpoint(os.path.join(checkpoint_dir, spec.checkpoint_name)))
     trainer = pl.Trainer(
         accelerator=accelerator,
         devices=1,
-        max_epochs=max_epochs,
+        max_epochs=spec.max_epochs,
         callbacks=callbacks,
         logger=loss_history,
         log_every_n_steps=1,

@@ -194,15 +194,30 @@ def frobenius_loss_trace_compiled(
     return sse_r.clamp(min=0.0).to(w_rkg.dtype)
 
 
-def solve_nnls_fista(A, B, max_iter=1000, tol=1e-6):
+@torch.no_grad()
+def solve_nnls_fista(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    max_iter: int = 1000,
+    rtol: float = 1e-5,
+    check_every: int = 25,
+) -> torch.Tensor:
     """
-    FISTA algorithm for NNLS solving Ax = B for x >= 0
+    FISTA (Beck & Teboulle) for the non-negative least squares problem :math:`\\min_{x \\geq 0} \\|Ax - B\\|_F^2`, which
+    is a separate problem for each column of ``B`` (for loadings: each cell).
+
+    It stops when an iteration changes every column of ``x`` by less than ``rtol`` of that column's norm (so the
+    criterion does not depend on the scale of the data, and a column that converges slowly is not hidden by the
+    others), or after ``max_iter`` iterations. The criterion is checked every ``check_every`` iterations only: checking
+    it makes the host wait for the device, which costs much more than an iteration, so checking every iteration makes
+    the solve several times slower on a GPU.
 
     Args:
         A: Coefficient matrix of shape (..., m, n)
         B: Right-hand side of shape (..., m, k)
         max_iter: Maximum number of iterations
-        tol: Convergence tolerance
+        rtol: The relative change of each column of ``x`` in an iteration below which the solve stops.
+        check_every: The number of iterations between checks of the stopping criterion.
 
     Returns:
         x: Solution of shape (..., n, k) with x >= 0
@@ -226,31 +241,25 @@ def solve_nnls_fista(A, B, max_iter=1000, tol=1e-6):
             v = v / v.norm(dim=-2, keepdim=True).clamp(min=1e-8)
         L = (v.transpose(-2, -1) @ AtA @ v).clamp(min=1e-12)  # (..., 1, 1)
     else:
-        eigenvals = torch.linalg.eigvals(AtA).real  # (..., n)
-        L = eigenvals.max(dim=-1, keepdim=True)[0].unsqueeze(-1)  # (..., 1, 1)
+        # AtA is symmetric: eigvalsh is exact, and its eigenvalues are real and in ascending order
+        L = torch.linalg.eigvalsh(AtA)[..., -1:].clamp(min=1e-12).unsqueeze(-1)  # (..., 1, 1)
 
-    # Initialize variables
     x = torch.zeros(*batch_dims, n, k, device=A.device, dtype=A.dtype)
-    y = x.clone()
-    t = torch.ones(*batch_dims, 1, 1, device=A.device, dtype=A.dtype)
+    y = x
+    t = 1.0  # the momentum is the same for every problem of the batch: a number, not a tensor on the device
 
-    for i in range(max_iter):
-        x_old = x.clone()
+    for i in range(1, max_iter + 1):
+        # gradient step from y, projected onto x >= 0
+        x_new = torch.clamp(y - (AtA @ y - AtB) / L, min=0)
+        # momentum
+        t_new = (1.0 + math.sqrt(1.0 + 4.0 * t * t)) / 2.0
+        y = x_new + ((t - 1.0) / t_new) * (x_new - x)
+        x_old, x, t = x, x_new, t_new
 
-        # Gradient step: grad = AtA @ y - AtB
-        grad = AtA @ y - AtB
-        x_new = torch.clamp(y - grad / L, min=0)
-
-        # Momentum update
-        t_new = (1 + torch.sqrt(1 + 4 * t**2)) / 2
-        y = x_new + ((t - 1) / t_new) * (x_new - x)
-
-        x = x_new
-        t = t_new
-
-        # Check convergence
-        if torch.norm(x - x_old) < tol:
-            break
+        if i % check_every == 0:
+            # columns that are 0 have converged when they stay 0
+            if (torch.linalg.norm(x - x_old, dim=-2) <= rtol * torch.linalg.norm(x, dim=-2)).all():
+                break
 
     return x
 
@@ -680,7 +689,10 @@ class NonNegativeMatrixFactorization(ABC, CellariumModel):
     reconstruction error are the same for every implementation, so they are implemented here.
     """
 
-    _alpha_tol = 1e-5
+    # the tolerance of the loadings solve of inference (see solve_nnls_fista): per cell, the loadings are then as
+    # accurate as after 1000 iterations (on real data, to ~4e-4 for the 99th percentile of cells at k=25, better at
+    # smaller k)
+    _alpha_rtol = 1e-5
 
     def __init__(self, var_names_g: Sequence[str], k_values: list[int], **kwargs):
         super().__init__()
@@ -768,7 +780,7 @@ class NonNegativeMatrixFactorization(ABC, CellariumModel):
             solve_nnls_fista(
                 D_kg.to(x_ng.device).unsqueeze(0).transpose(1, 2),
                 x_ng.t(),
-                tol=self._alpha_tol * 0.1,
+                rtol=self._alpha_rtol,
                 max_iter=1000,
             )
             .transpose(1, 2)

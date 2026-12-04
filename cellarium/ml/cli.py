@@ -6,10 +6,13 @@ Command line interface for Cellarium ML.
 """
 
 import copy
+import io
 import os
 import sys
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, redirect_stderr
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache
 from operator import attrgetter
@@ -29,6 +32,9 @@ from cellarium.ml import CellariumAnnDataDataModule, CellariumModule, CellariumP
 from cellarium.ml.utilities.data import AnnDataField, collate_fn
 
 cached_loaders: dict[Callable[[str], Any] | str, Callable[[str], Any]] = {}
+
+# whether the cli of a model runs its subcommand (False: parse and instantiate only, see `check_config`)
+_RUN_SUBCOMMAND: ContextVar[bool] = ContextVar("_RUN_SUBCOMMAND", default=True)
 
 
 def _resolve_loader(loader_fn: Callable[[str], Any] | str) -> Callable[[str], Any]:
@@ -717,6 +723,7 @@ def lightning_cli_factory(
                 CellariumAnnDataDataModule,
                 trainer_defaults=trainer_defaults,
                 args=args,
+                run=_RUN_SUBCOMMAND.get(),
             )
 
         def _add_instantiators(self) -> None:
@@ -1571,14 +1578,50 @@ def main(args: ArgsType = None) -> None:
             raise ValueError("'model_name' must be specified after cellarium-ml")
         model_name = args.pop(0)
 
+    model_cli = _registered_model_cli(model_name)
+    with _cli_warnings_filtered():
+        model_cli(args)  # run the model
+
+
+def _registered_model_cli(model_name: str) -> Callable[[ArgsType], None]:
     if model_name not in REGISTERED_MODELS:
         raise ValueError(f"'model_name' must be one of {list(REGISTERED_MODELS.keys())}. Got '{model_name}'")
-    model_cli = REGISTERED_MODELS[model_name]
+    return REGISTERED_MODELS[model_name]
+
+
+@contextmanager
+def _cli_warnings_filtered() -> Iterator[None]:
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Transforming to str index.")
         warnings.filterwarnings("ignore", message="LightningCLI's args parameter is intended to run from within Python")
         warnings.filterwarnings("ignore", message="Your `IterableDataset` has `__len__` defined.")
-        model_cli(args)  # run the model
+        yield
+
+
+def check_config(model_name: str, config_path: str) -> None:
+    """
+    Parse the config file ``config_path`` as ``cellarium-ml <model_name> fit --config <config_path>`` does, and
+    instantiate the model, the data and the trainer as it does, but do not train: so that a config that the command
+    would reject is found before the command is run. This opens the data and reads one cell of it (to derive the
+    genes of the model), and seeds nothing.
+
+    Raises:
+        ValueError: If the command would reject the config.
+    """
+    model_cli = _registered_model_cli(model_name)
+    token = _RUN_SUBCOMMAND.set(False)
+    errors = io.StringIO()
+    try:
+        with _cli_warnings_filtered(), redirect_stderr(errors):
+            model_cli(["--config", config_path, "--seed_everything", "false"])
+    except SystemExit as error:  # how the parser rejects a config, after it writes why to stderr
+        raise ValueError(
+            f"`cellarium-ml {model_name} fit` rejects the config {config_path}:\n{errors.getvalue().strip()}"
+        ) from error
+    finally:
+        _RUN_SUBCOMMAND.reset(token)
+        # the files that configs load may have changed by the time a config is checked again
+        cached_loaders.clear()
 
 
 if __name__ == "__main__":

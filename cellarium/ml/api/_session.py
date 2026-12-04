@@ -36,6 +36,8 @@ from cellarium.ml.api.cellariumdata import CellariumData, CellariumDataView, Tra
 
 FORMAT_VERSION = 1
 _MANIFEST = "manifest.pkl"
+_HVG_FILE = "hvg.parquet"
+_HVG_COLUMN = "highly_variable"
 _CHUNK_BYTES = 64 * 2**20  # the rows of an obsm array are copied to its file this much at a time
 
 
@@ -107,7 +109,54 @@ def _save_array(value: Any, path: Path) -> None:
     del out
 
 
+def _module_files(directory: Path, i: int) -> tuple[Path, Path]:
+    """The checkpoint and the record of training of the ``i``-th trained module of the session at ``directory``."""
+    return directory / "modules" / f"{i}.ckpt", directory / "modules" / f"{i}.meta.pt"
+
+
+def _read_manifest(directory: Path) -> dict[str, Any]:
+    if not (directory / _MANIFEST).exists():
+        raise ValueError(f"{directory} is not a saved session (it has no {_MANIFEST}), or its saving did not finish.")
+    with open(directory / _MANIFEST, "rb") as manifest_file:
+        manifest = pickle.load(manifest_file)
+    if manifest["format_version"] != FORMAT_VERSION:
+        raise ValueError(
+            f"{directory} has format version {manifest['format_version']}, but this version reads {FORMAT_VERSION}."
+        )
+    return manifest
+
+
+def saved_module_checkpoint(path: str | Path, key: str) -> Path:
+    """
+    The checkpoint of ``trained_modules[key]`` in the session saved at ``path``, which
+    :meth:`CellariumModule.load_from_checkpoint` reads (and so does ``!CheckpointLoader`` in a config).
+    """
+    directory = Path(path).expanduser()
+    keys = _read_manifest(directory)["trained_modules"]
+    if key not in keys:
+        raise KeyError(f"The session saved at {directory} has no trained module {key!r}; it has {keys}.")
+    return _module_files(directory, keys.index(key))[0]
+
+
+def saved_hvg_file(path: str | Path) -> Path:
+    """
+    The file of the highly variable genes in the session saved at ``path``, a parquet table that
+    :func:`highly_variable_gene_names` turns into the names of the genes.
+    """
+    file = Path(path).expanduser() / _HVG_FILE
+    if not file.exists():
+        raise ValueError(f"The session saved at {path} has no highly variable genes.")
+    return file
+
+
+def highly_variable_gene_names(table: pd.DataFrame) -> list[str]:
+    """The names of the highly variable genes in ``table``, as read from :func:`saved_hvg_file`."""
+    column = table[_HVG_COLUMN]
+    return column.index[column.to_numpy(dtype=bool)].astype(str).tolist()
+
+
 def _save_module(trained: TrainedModule, directory: Path, i: int) -> None:
+    ckpt_file, meta_file = _module_files(directory, i)
     module = trained.module
     checkpoint = {
         "state_dict": {key: value.detach().cpu() for key, value in module.state_dict().items()},
@@ -118,7 +167,7 @@ def _save_module(trained: TrainedModule, directory: Path, i: int) -> None:
     on_save_checkpoint = getattr(module.model, "on_save_checkpoint", None)
     if callable(on_save_checkpoint):
         on_save_checkpoint(checkpoint)
-    torch.save(checkpoint, directory / f"{i}.ckpt")
+    torch.save(checkpoint, ckpt_file)
     meta = {
         "history": trained.history,
         "config": trained.config,
@@ -126,7 +175,7 @@ def _save_module(trained: TrainedModule, directory: Path, i: int) -> None:
         "complete": trained.complete,
         "batch_keys": trained.batch_keys,
     }
-    torch.save(meta, directory / f"{i}.meta.pt")
+    torch.save(meta, meta_file)
 
 
 def save_session(cdata: CellariumData, path: str, overwrite: bool) -> None:
@@ -188,9 +237,9 @@ def save_session(cdata: CellariumData, path: str, overwrite: bool) -> None:
     for i, key in enumerate(obsm_keys):
         _save_array(cdata.obsm[key], target / "obsm" / f"{i}.npy")
     if cdata.hvg is not None:
-        cdata.hvg.rename("highly_variable").to_frame().to_parquet(target / "hvg.parquet")
+        cdata.hvg.rename(_HVG_COLUMN).to_frame().to_parquet(target / _HVG_FILE)
     for i, key in enumerate(module_keys):
-        _save_module(cdata.trained_modules[key], target / "modules", i)
+        _save_module(cdata.trained_modules[key], target, i)
     with open(target / _MANIFEST, "wb") as manifest_file:
         pickle.dump(manifest, manifest_file)
 
@@ -227,14 +276,7 @@ def load_session(
 ) -> CellariumData:
     """The implementation of :meth:`CellariumData.load`, which documents the arguments."""
     directory = Path(path).expanduser()
-    if not (directory / _MANIFEST).exists():
-        raise ValueError(f"{directory} is not a saved session (it has no {_MANIFEST}), or its saving did not finish.")
-    with open(directory / _MANIFEST, "rb") as manifest_file:
-        manifest = pickle.load(manifest_file)
-    if manifest["format_version"] != FORMAT_VERSION:
-        raise ValueError(
-            f"{directory} has format version {manifest['format_version']}, but this version reads {FORMAT_VERSION}."
-        )
+    manifest = _read_manifest(directory)
 
     kwargs = dict(manifest["init_kwargs"])
     if h5ad_paths is not None or deltacells_uri is not None:  # (passing both is for the constructor to refuse)
@@ -260,11 +302,12 @@ def load_session(
         cdata.load_labels(str(directory / "obs_computed.parquet"))
     for i, key in enumerate(manifest["obsm"]):
         cdata.obsm[key] = np.load(directory / "obsm" / f"{i}.npy", mmap_mode="r")
-    if (directory / "hvg.parquet").exists():
-        cdata.hvg = pd.read_parquet(directory / "hvg.parquet")["highly_variable"]
+    if (directory / _HVG_FILE).exists():
+        cdata.hvg = pd.read_parquet(directory / _HVG_FILE)[_HVG_COLUMN]
     for i, key in enumerate(manifest["trained_modules"]):
-        module = CellariumModule.load_from_checkpoint(directory / "modules" / f"{i}.ckpt", map_location="cpu")
-        meta = torch.load(directory / "modules" / f"{i}.meta.pt", map_location="cpu", weights_only=False)
+        ckpt_file, meta_file = _module_files(directory, i)
+        module = CellariumModule.load_from_checkpoint(ckpt_file, map_location="cpu")
+        meta = torch.load(meta_file, map_location="cpu", weights_only=False)
         cdata.trained_modules[key] = TrainedModule(module=module, **meta)
     for key in manifest["current_embeddings"]:
         cdata._embedding_sources[f"X_{key}"] = (cdata.trained_modules[key], cdata.obsm[f"X_{key}"])
