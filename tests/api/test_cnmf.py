@@ -20,6 +20,7 @@ from cellarium.ml.api import NMFOutput
 from cellarium.ml.api._data_transforms import OnePassRecipe, fit_or_reuse
 from cellarium.ml.api.cellariumdata import CellariumData
 from cellarium.ml.api.tools import cnmf, pca
+from cellarium.ml.api.tools.cnmf import _shard_sample
 from cellarium.ml.cli import main
 from cellarium.ml.models import OnlineNonNegativeMatrixFactorization
 from cellarium.ml.models.ols import StreamingOrdinaryLeastSquares
@@ -301,6 +302,47 @@ def test_reconstruction_error_needs_a_consensus(output):
         output.calculate_reconstruction_error(accelerator="cpu")
 
 
+def test_reconstruction_error_from_a_fraction_of_the_cells_scales_the_error_of_a_shard_sample(output):
+    output.compute_consensus_factors(density_threshold=1.0)
+    sample, scale = _shard_sample(output.cdata, 0.5)
+    assert sample.n_obs == N_CELLS // 2 and scale == pytest.approx(2.0)  # one of the two shards
+    of_the_sample = output.calculate_reconstruction_error(cdata=sample, accelerator="cpu")
+
+    estimate = output.calculate_reconstruction_error(accelerator="cpu", reconstruction_estimation_cell_fraction=0.5)
+    assert estimate == pytest.approx({k: scale * error for k, error in of_the_sample.items()})
+    assert output.reconstruction_error is estimate
+
+
+def test_a_shard_sample_is_of_whole_shards_and_the_same_on_every_call(tmp_path):
+    cdata = make_cdata(tmp_path, n_files=10)  # 10 shards of 10 cells
+    sample, scale = _shard_sample(cdata, 0.3)
+    positions = sample.root_indices
+    shard_n = positions // 10
+    assert len(np.unique(shard_n)) == 3 and len(positions) == 30
+    assert scale == pytest.approx(N_CELLS / 30)
+    np.testing.assert_array_equal(_shard_sample(cdata, 0.3)[0].root_indices, positions)
+
+    assert _shard_sample(cdata, 0.01)[0].n_obs == 10  # at least one shard
+    assert _shard_sample(cdata, 1.0) == (cdata, 1.0)
+
+
+def test_a_shard_sample_of_a_view_draws_the_cells_of_the_view_shard_by_shard(tmp_path):
+    cdata = make_cdata(tmp_path, n_files=10)
+    view = cdata[np.arange(0, N_CELLS, 3)]  # cells in every shard, and not the same number in each
+    sample, scale = _shard_sample(view, 0.5)
+    drawn = np.unique(sample.root_indices // 10)
+    assert len(drawn) == 5
+    # every cell of the view in a drawn shard, and no other
+    np.testing.assert_array_equal(sample.root_indices, view.root_indices[np.isin(view.root_indices // 10, drawn)])
+    assert scale == pytest.approx(view.n_obs / sample.n_obs)
+
+
+def test_a_shard_sample_of_cells_in_memory_draws_them_one_by_one(tmp_path):
+    ram = make_cdata(tmp_path).to_ram()  # one shard
+    sample, scale = _shard_sample(ram, 0.3)
+    assert sample.n_obs == 30 and scale == pytest.approx(N_CELLS / 30)
+
+
 def test_the_k_selection_plot_covers_the_k_with_both(output):
     output.compute_consensus_factors(k_values=2, density_threshold=1.0)
     output.calculate_reconstruction_error(accelerator="cpu")
@@ -481,6 +523,27 @@ def test_maximal_stability_k_selection_keeps_the_best_consensus_of_every_k(outpu
         fast_or_exhaustive=search, density_threshold_limits=(0.05, 0.9), local_neighborhood_size=0.5, accelerator="cpu"
     )
     assert len(plt.get_fignums()) == 1
+
+
+def test_the_k_selection_plots_can_estimate_the_error_from_a_fraction_of_the_cells(output):
+    output.default_k_selection_plot(accelerator="cpu", reconstruction_estimation_cell_fraction=0.5)
+    assert sorted(output.reconstruction_error) == K_VALUES
+    output.maximal_stability_k_selection_plot(
+        density_threshold_limits=(0.05, 0.9),
+        local_neighborhood_size=0.5,
+        accelerator="cpu",
+        reconstruction_estimation_cell_fraction=0.5,
+    )
+    assert sorted(output.reconstruction_error) == K_VALUES
+    assert len(plt.get_fignums()) == 2
+
+
+@pytest.mark.parametrize("fraction", [0.0, -0.5, 1.5])
+def test_the_fraction_of_the_cells_is_checked_before_the_consensus(output, fraction):
+    for select in (output.default_k_selection, output.maximal_stability_k_selection):
+        with pytest.raises(ValueError, match="reconstruction_estimation_cell_fraction"):
+            select(accelerator="cpu", reconstruction_estimation_cell_fraction=fraction)
+        assert output._consensus == {}
 
 
 def test_maximal_stability_k_selection_errors_name_the_k(output):
