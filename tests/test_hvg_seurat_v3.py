@@ -15,7 +15,7 @@ from cellarium.ml import CellariumModule
 from cellarium.ml.cli import main
 from cellarium.ml.models import HVGSeuratV3, OnePassMeanVarStd
 from cellarium.ml.models.hvg_seurat_v3 import _fit_loess_with_jitter
-from cellarium.ml.utilities.data import collate_fn
+from cellarium.ml.utilities.data import collate_fn, to_torch_sparse_coo, to_torch_sparse_csr
 
 N_TOP_GENES = 200
 jaccard_threshold = 1.0  # exact match
@@ -295,8 +295,8 @@ def test_hvg_seurat_v3_invalid_batch_clip_not_zero():
     # mean_j = (j+1)*0.5, var_j = mean_j * 2
     means = torch.arange(1, n_genes + 1, dtype=torch.float32) * 0.5
     vars_ = means * 2.0
-    model.onepass.x_sums_bg[0] = means * N
-    model.onepass.x_squared_sums_bg[0] = (vars_ + means**2) * N
+    model.onepass.x_mean_bg[0] = means
+    model.onepass.x_m2_bg[0] = vars_ * (N - 1)
 
     model._compute_clip_val()
 
@@ -406,8 +406,8 @@ def test_hvg_seurat_v3_float32_accumulators_match_float64(tmp_path):
         for dtype in dtypes
     }
     model32, model64 = models["float32"], models["float64"]
-    assert model32.onepass.x_sums_bg.dtype == torch.float32
-    assert model64.onepass.x_sums_bg.dtype == torch.float64
+    assert model32.onepass.x_mean_bg.dtype == torch.float32
+    assert model64.onepass.x_mean_bg.dtype == torch.float64
 
     # the intermediate statistics
     torch.testing.assert_close(model32.mean_bg.double(), model64.mean_bg, rtol=1e-5, atol=0)
@@ -423,7 +423,7 @@ def test_hvg_seurat_v3_float32_accumulators_match_float64(tmp_path):
 
 
 def test_hvg_seurat_v3_mean_is_exact_with_large_means_and_float32():
-    """The mean (shift + mean of the shifted counts) is accurate even when the counts are large."""
+    """The mean (the minibatch means, merged) is accurate even when the counts are large."""
     x, _ = _counts_with_large_means(n_batch=1, n_cells=4000)
     var_names = np.array([f"gene_{i}" for i in range(x.shape[1])])
     model = HVGSeuratV3(var_names_g=var_names, n_top_genes=10, accumulator_dtype="float32", output_path=None)
@@ -440,6 +440,52 @@ def _assert_same_hvg(model: HVGSeuratV3, expected: HVGSeuratV3, n_top_genes: int
     assert model.hvg_dfs is not None and expected.hvg_dfs is not None
     df, expected_df = model.hvg_dfs[n_top_genes], expected.hvg_dfs[n_top_genes]
     pd.testing.assert_frame_equal(df, expected_df, rtol=1e-9)
+
+
+def _sparse_loader(
+    x: np.ndarray, var_names: np.ndarray, batch_idx: np.ndarray | None, layout: str, batch_size: int = 64
+) -> torch.utils.data.DataLoader:
+    """Minibatches of ``x`` as the sparse CSR or COO tensors that a dataloader sends."""
+    to_sparse = to_torch_sparse_csr if layout == "csr" else to_torch_sparse_coo
+    batches = []
+    for start in range(0, len(x), batch_size):
+        rows = slice(start, start + batch_size)
+        batch = {"x_ng": to_sparse(scipy.sparse.csr_matrix(x[rows])), "var_names_g": var_names}
+        if batch_idx is not None:
+            batch["batch_index_n"] = torch.from_numpy(batch_idx[rows])
+        batches.append(batch)
+    return torch.utils.data.DataLoader(batches, batch_size=None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("layout", ["csr", "coo"])
+@pytest.mark.parametrize("batched", [False, True], ids=["no_batch", "with_batch"])
+def test_hvg_seurat_v3_sparse_counts_match_dense(tmp_path, layout, batched):
+    """Both epochs sum over the stored entries of sparse counts, and add the zeros: the result is that of dense."""
+    x, batch_idx = _counts_with_large_means(n_cells=2000)
+    assert (x == 0).mean() > 0.15  # the low-mean genes are mostly zeros
+    var_names = np.array([f"gene_{i}" for i in range(x.shape[1])])
+    n_batch, batches = (3, batch_idx) if batched else (1, None)
+    batch_key = "batch_index_n" if batched else None
+
+    dense = _run_model(
+        x=x,
+        var_names=var_names,
+        n_batch=n_batch,
+        batch_idx=batches,
+        batch_key=batch_key,
+        output_path=str(tmp_path / "dense.csv"),
+        n_top_genes=50,
+        batch_size=64,
+    )
+    sparse = HVGSeuratV3(
+        var_names_g=var_names,
+        n_top_genes=50,
+        n_batch=n_batch,
+        use_batch_key=batched,
+        output_path=str(tmp_path / "sparse.csv"),
+    )
+    _fit(sparse, _sparse_loader(x, var_names, batches, layout), max_epochs=2)
+    _assert_same_hvg(sparse, dense)
 
 
 @pytest.mark.parametrize("batched", [False, True], ids=["no_batch", "with_batch"])

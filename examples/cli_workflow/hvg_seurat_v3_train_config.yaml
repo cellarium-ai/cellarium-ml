@@ -31,7 +31,6 @@ trainer:
       param_to_hook_all_reduce: null
       mixed_precision: null
       device_mesh: null
-      skip_all_reduce_unused_params: false
   devices: auto
   num_nodes: 1
   precision: null
@@ -72,8 +71,7 @@ trainer:
   model_registry: null
 model:
   cpu_transforms: null
-  transforms:
-    - cellarium.ml.transforms.Densify
+  transforms: null
   model:
     class_path: cellarium.ml.models.HVGSeuratV3
     init_args:

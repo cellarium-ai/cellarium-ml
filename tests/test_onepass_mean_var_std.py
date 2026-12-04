@@ -9,6 +9,7 @@ from typing import Literal
 import lightning.pytorch as pl
 import numpy as np
 import pytest
+import scipy.sparse
 import torch
 from anndata import AnnData
 from lightning.pytorch.strategies import DDPStrategy
@@ -17,7 +18,7 @@ from cellarium.ml import CellariumModule
 from cellarium.ml.data import DistributedAnnDataCollection, IterableDistributedAnnDataCollectionDataset
 from cellarium.ml.models import OnePassMeanVarStd
 from cellarium.ml.transforms import Log1p, NormalizeTotal
-from cellarium.ml.utilities.data import AnnDataField, collate_fn
+from cellarium.ml.utilities.data import AnnDataField, collate_fn, to_torch_sparse_coo, to_torch_sparse_csr
 from tests.common import BoringDataset, BoringDatasetSCVI
 
 
@@ -47,21 +48,22 @@ def dadc(adata: AnnData, tmp_path: Path):
     )
 
 
-# @pytest.mark.parametrize("shuffle", [False, True])
-# @pytest.mark.parametrize("num_workers", [0, 2])
-# @pytest.mark.parametrize("batch_size", [1, 2, 3])
-# @pytest.mark.parametrize("algorithm", ["naive", "shifted_data"])
+def _sparse_csr(x: np.ndarray) -> torch.Tensor:
+    """A dense numpy batch as the sparse CSR tensor that a dataloader sends (module level: workers pickle it)."""
+    return to_torch_sparse_csr(scipy.sparse.csr_matrix(x))
+
+
 @pytest.mark.parametrize(
-    "shuffle,num_workers,batch_size,algorithm",
+    "shuffle,num_workers,batch_size,sparse",
     [
-        # num_workers=0: cover all batch sizes, both shuffle states, both algorithms
-        (False, 0, 1, "naive"),
-        (True, 0, 2, "naive"),
-        (False, 0, 3, "shifted_data"),
-        (True, 0, 1, "shifted_data"),
-        # num_workers=2: one representative case per algorithm to exercise worker plumbing
-        (True, 2, 2, "naive"),
-        (True, 2, 3, "shifted_data"),
+        # num_workers=0: cover all batch sizes, both shuffle states, dense and sparse counts
+        (False, 0, 1, False),
+        (True, 0, 2, False),
+        (False, 0, 3, True),
+        (True, 0, 1, True),
+        # num_workers=2: one representative case of each to exercise worker plumbing
+        (True, 2, 2, False),
+        (True, 2, 3, True),
     ],
 )
 def test_onepass_mean_var_std_multi_device(
@@ -70,14 +72,14 @@ def test_onepass_mean_var_std_multi_device(
     shuffle: bool,
     num_workers: int,
     batch_size: int,
-    algorithm: Literal["naive", "shifted_data"],
+    sparse: bool,
 ):
     devices = int(os.environ.get("TEST_DEVICES", "1"))
     # prepare dataloader
     dataset = IterableDistributedAnnDataCollectionDataset(
         dadc,
         batch_keys={
-            "x_ng": AnnDataField("X"),
+            "x_ng": AnnDataField("X", convert_fn=_sparse_csr) if sparse else AnnDataField("X"),  # type: ignore[arg-type]
             "var_names_g": AnnDataField("var_names"),
         },
         batch_size=batch_size,
@@ -91,7 +93,7 @@ def test_onepass_mean_var_std_multi_device(
     transforms = [NormalizeTotal(target_count=10_000), Log1p()]
 
     # fit
-    model = OnePassMeanVarStd(var_names_g=dadc.var_names, algorithm=algorithm)
+    model = OnePassMeanVarStd(var_names_g=dadc.var_names)
     module = CellariumModule(transforms=transforms, model=model)
     strategy = DDPStrategy(broadcast_buffers=False) if devices > 1 else "auto"
     trainer = pl.Trainer(
@@ -127,8 +129,7 @@ def test_onepass_mean_var_std_multi_device(
     np.testing.assert_allclose(expected_std, actual_std, atol=1e-4)
 
 
-@pytest.mark.parametrize("algorithm", ["naive", "shifted_data"])
-def test_load_from_checkpoint_multi_device(tmp_path: Path, algorithm: Literal["naive", "shifted_data"]):
+def test_load_from_checkpoint_multi_device(tmp_path: Path):
     n, g = 3, 2
     var_names_g = np.array([f"gene_{i}" for i in range(g)])
     devices = int(os.environ.get("TEST_DEVICES", "1"))
@@ -141,7 +142,7 @@ def test_load_from_checkpoint_multi_device(tmp_path: Path, algorithm: Literal["n
         collate_fn=collate_fn,
     )
     # model
-    model = OnePassMeanVarStd(var_names_g=var_names_g, algorithm=algorithm)
+    model = OnePassMeanVarStd(var_names_g=var_names_g)
     module = CellariumModule(model=model)
     # trainer
     strategy = DDPStrategy(broadcast_buffers=False) if devices > 1 else "auto"
@@ -168,15 +169,14 @@ def test_load_from_checkpoint_multi_device(tmp_path: Path, algorithm: Literal["n
     np.testing.assert_allclose(model.mean_g, loaded_model.mean_g, atol=1e-6)
     np.testing.assert_allclose(model.var_g, loaded_model.var_g, atol=1e-6)
     np.testing.assert_allclose(model.std_g, loaded_model.std_g, atol=1e-6)
-    np.testing.assert_allclose(model.x_shift_bg, loaded_model.x_shift_bg, atol=1e-6)
-    assert model.algorithm == loaded_model.algorithm
+    np.testing.assert_allclose(model.x_m2_bg, loaded_model.x_m2_bg, atol=1e-6)
+    assert model.x_size_b.tolist() == loaded_model.x_size_b.tolist()
 
 
-@pytest.mark.parametrize("algorithm", ["naive", "shifted_data"])
-def test_cell_count_is_exact_beyond_float32_integers(algorithm: Literal["naive", "shifted_data"]):
+def test_cell_count_is_exact_beyond_float32_integers():
     """A float32 count would stay at 2**24 when 1 is added to it."""
     var_names_g = np.array(["x"])
-    onepass = OnePassMeanVarStd(var_names_g=var_names_g, algorithm=algorithm)
+    onepass = OnePassMeanVarStd(var_names_g=var_names_g)
     assert onepass.x_size_b.dtype == torch.int64
     onepass.x_size_b[0] = 2**24
     onepass(x_ng=torch.ones(3, 1), var_names_g=var_names_g)
@@ -185,15 +185,16 @@ def test_cell_count_is_exact_beyond_float32_integers(algorithm: Literal["naive",
 
 @pytest.mark.parametrize("mean", [1, 100])
 @pytest.mark.parametrize("accumulator_dtype", ["float32", "float64"])
-@pytest.mark.parametrize("algorithm", ["naive", "shifted_data"])
-def test_accuracy(
-    mean: float, accumulator_dtype: Literal["float32", "float64"], algorithm: Literal["naive", "shifted_data"]
-):
+def test_accuracy(mean: float, accumulator_dtype: Literal["float32", "float64"]):
+    """
+    A variance 1e-6 of the squared mean: the sum of squares of the values would lose it entirely in float32, the
+    merged deviations from the means do not.
+    """
     n_trials = 5_000_000
     std = 0.1
     x = mean + std * torch.randn(n_trials, dtype=torch.float64)
 
-    onepass = OnePassMeanVarStd(var_names_g=np.array(["x"]), algorithm=algorithm, accumulator_dtype=accumulator_dtype)
+    onepass = OnePassMeanVarStd(var_names_g=np.array(["x"]), accumulator_dtype=accumulator_dtype)
     for chunk in x.float().split(1000):
         onepass(x_ng=chunk[:, None], var_names_g=["x"])
 
@@ -204,16 +205,12 @@ def test_accuracy(
 
     var_expected = x.var(correction=1).item()
     var_actual = onepass.var_g[0].item()
-    if algorithm == "naive" and accumulator_dtype == "float32" and mean == 100:
-        with pytest.raises(AssertionError):
-            assert var_actual == pytest.approx(var_expected, rel=1e-3)
-    else:
-        assert var_actual == pytest.approx(var_expected, rel=1e-3)
+    assert var_actual == pytest.approx(var_expected, rel=1e-3)
 
 
 def test_statistics_are_float32_whatever_the_accumulators():
     onepass = OnePassMeanVarStd(var_names_g=np.array(["a", "b"]), n_batch=2, output_path=None)
-    assert onepass.x_sums_bg.dtype == torch.float64
+    assert onepass.x_mean_bg.dtype == torch.float64
     onepass(x_ng=torch.ones(3, 2), var_names_g=np.array(["a", "b"]), batch_index_n=torch.tensor([0, 1, 1]))
     for statistic in (onepass.mean_g, onepass.var_g, onepass.std_g, onepass.batch_mean_bg, onepass.batch_var_bg):
         assert statistic.dtype == torch.float32
@@ -222,8 +219,6 @@ def test_statistics_are_float32_whatever_the_accumulators():
 def test_rejects_unknown_options():
     with pytest.raises(ValueError, match="accumulator_dtype"):
         OnePassMeanVarStd(var_names_g=np.array(["a"]), accumulator_dtype="float16")  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="algorithm"):
-        OnePassMeanVarStd(var_names_g=np.array(["a"]), algorithm="welford")  # type: ignore[arg-type]
 
 
 def test_variance_of_a_single_cell_is_zero_and_of_no_cells_nan():
@@ -241,41 +236,89 @@ def test_variance_of_a_single_cell_is_zero_and_of_no_cells_nan():
     torch.testing.assert_close(onepass.var_g, x.var(0, correction=1))
 
 
-def test_shifts_are_set_per_batch_when_a_batch_first_appears():
-    n_genes = 4
-    var_names = np.array([f"gene_{i}" for i in range(n_genes)])
-    model = OnePassMeanVarStd(var_names_g=var_names, n_batch=3, output_path=None)
-
-    def step(x: np.ndarray, batch: list[int]) -> None:
-        model(x_ng=torch.tensor(x, dtype=torch.float32), var_names_g=var_names, batch_index_n=torch.tensor(batch))
-
-    # batches 0 and 1 are in the first step, batch 2 is not
-    step(np.array([[1, 2, 3, 4], [3, 4, 5, 6], [10, 10, 10, 10]]), [0, 0, 1])
-    assert model.x_shift_set_b.tolist() == [True, True, False]
-    assert not model._shifts_complete
-    torch.testing.assert_close(model.x_shift_bg[0].float(), torch.tensor([2.0, 3.0, 4.0, 5.0]))
-    torch.testing.assert_close(model.x_shift_bg[1].float(), torch.tensor([10.0, 10.0, 10.0, 10.0]))
-
-    # batch 2 appears in the second step, and the shifts of 0 and 1 stay as they were
-    step(np.array([[100, 200, 300, 400], [20, 20, 20, 20], [50, 60, 70, 80]]), [2, 1, 2])
-    assert model.x_shift_set_b.tolist() == [True, True, True]
-    assert model._shifts_complete
-    torch.testing.assert_close(model.x_shift_bg[2].float(), torch.tensor([75.0, 130.0, 185.0, 240.0]))  # type: ignore[unreachable]
-    torch.testing.assert_close(model.x_shift_bg[1].float(), torch.tensor([10.0, 10.0, 10.0, 10.0]))
-    assert model.x_size_b.tolist() == [2, 2, 2]
-
-    # whatever the shifts, the mean is the mean of the counts of the batch
-    torch.testing.assert_close(
-        model.batch_mean_bg, torch.tensor([[2.0, 3.0, 4.0, 5.0], [15.0, 15.0, 15.0, 15.0], [75.0, 130.0, 185.0, 240.0]])
-    )
+def _sparse_counts(rng: np.random.Generator, n: int, g: int) -> np.ndarray:
+    """Counts with most entries zero, some genes much larger than others, a row of zeros and a gene of zeros."""
+    x = rng.poisson(0.3, size=(n, g)) * rng.uniform(1, 1000, size=g)
+    x[3] = 0
+    x[:, 1] = 0
+    return x.astype(np.float32)
 
 
-def test_naive_algorithm_does_not_shift():
-    var_names = np.array(["a"])
-    model = OnePassMeanVarStd(var_names_g=var_names, algorithm="naive", output_path=None)
-    model(x_ng=torch.tensor([[1.0], [3.0]]), var_names_g=var_names)
-    assert not model.x_shift_set_b.any() and (model.x_shift_bg == 0).all()
-    assert model.x_sums_bg.item() == 4.0
+def _layout(x: np.ndarray, layout: str) -> torch.Tensor:
+    dense = torch.from_numpy(x)
+    if layout == "csr":
+        return _sparse_csr(x)
+    if layout == "coo":
+        return to_torch_sparse_coo(scipy.sparse.csr_matrix(x))
+    return dense
+
+
+@pytest.mark.parametrize("layout", ["csr", "coo"])
+@pytest.mark.parametrize("n_batch", [1, 3])
+@pytest.mark.parametrize("accumulator_dtype", ["float32", "float64"])
+def test_sparse_counts_give_the_statistics_of_the_dense_counts(
+    layout: str, n_batch: int, accumulator_dtype: Literal["float32", "float64"]
+):
+    rng = np.random.default_rng(7)
+    n, g = 40, 6
+    var_names = np.array([f"gene_{i}" for i in range(g)])
+    x = _sparse_counts(rng, n, g)
+    batch_index = rng.integers(0, n_batch, size=n)
+    if n_batch > 1:
+        batch_index[:8] = 0  # the first minibatch has only batch 0: the others first appear later
+
+    models = {}
+    for each in ("dense", layout):
+        model = OnePassMeanVarStd(
+            var_names_g=var_names, n_batch=n_batch, output_path=None, accumulator_dtype=accumulator_dtype
+        )
+        for start in range(0, n, 8):
+            rows = slice(start, start + 8)
+            model(
+                x_ng=_layout(x[rows], each),
+                var_names_g=var_names,
+                batch_index_n=torch.from_numpy(batch_index[rows]) if n_batch > 1 else None,
+            )
+        models[each] = model
+
+    rtol = 1e-12 if accumulator_dtype == "float64" else 1e-5
+    dense, sparse = models["dense"], models[layout]
+    assert sparse.x_size_b.tolist() == dense.x_size_b.tolist()
+    torch.testing.assert_close(sparse.x_mean_bg, dense.x_mean_bg, rtol=rtol, atol=0)
+    torch.testing.assert_close(sparse.x_m2_bg, dense.x_m2_bg, rtol=rtol, atol=0)
+
+    # and both are the statistics of the counts
+    x64 = x.astype(np.float64)
+    expected_var_bg = np.stack([x64[batch_index == b].var(0, ddof=1) for b in range(n_batch)])
+    np.testing.assert_allclose(sparse.batch_var_bg, expected_var_bg, rtol=1e-5)
+    np.testing.assert_allclose(sparse.var_g, x64.var(0, ddof=1), rtol=1e-5)
+
+
+@pytest.mark.parametrize("layout", ["csr", "coo"])
+def test_sparse_counts_not_in_canonical_format_are_rejected(layout: str):
+    var_names = np.array(["a", "b", "c"])
+    # row 0 has column 1 twice: a duplicate, which would make the variance wrong
+    row, col, values = torch.tensor([0, 0, 0, 1]), torch.tensor([0, 1, 1, 2]), torch.tensor([1.0, 2.0, 3.0, 4.0])
+    if layout == "csr":
+        x = torch.sparse_csr_tensor(torch.tensor([0, 3, 4]), col, values, size=(2, 3))
+    else:
+        x = torch.sparse_coo_tensor(torch.stack([row, col]), values, size=(2, 3))  # not coalesced
+    model = OnePassMeanVarStd(var_names_g=var_names, output_path=None)
+    with pytest.raises(ValueError, match="canonical format: 1 stored entries"):
+        model(x_ng=x, var_names_g=var_names)
+
+
+def test_sparse_format_is_checked_after_the_first_minibatch_and_at_the_end():
+    """The first minibatch is checked at once; the later ones are counted, and checked at the end of the epoch."""
+    var_names = np.array(["a", "b"])
+    model = OnePassMeanVarStd(var_names_g=var_names, output_path=None)
+    model(x_ng=_sparse_csr(np.array([[1.0, 2.0]], dtype=np.float32)), var_names_g=var_names)
+    unsorted = torch.sparse_csr_tensor(torch.tensor([0, 2]), torch.tensor([1, 0]), torch.tensor([2.0, 1.0]), (1, 2))
+    model(x_ng=unsorted, var_names_g=var_names)  # counted, not raised
+
+    trainer = pl.Trainer(barebones=True, accelerator="cpu", devices=1)
+    with pytest.raises(ValueError, match="canonical format"):
+        model.on_train_epoch_end(trainer)
 
 
 def _fit_batches(var_names: np.ndarray, chunks: list[tuple[np.ndarray, np.ndarray]], n_batch: int):
@@ -294,7 +337,7 @@ def test_load_moments_from_another_model_with_the_same_batches_or_pooled():
 
     same = OnePassMeanVarStd(var_names_g=var_names, n_batch=4, output_path=None, accumulator_dtype="float32")
     same.load_moments_from(source)
-    assert same.x_sums_bg.dtype == torch.float32
+    assert same.x_mean_bg.dtype == torch.float32
     torch.testing.assert_close(same.batch_mean_bg, source.batch_mean_bg)
     torch.testing.assert_close(same.batch_var_bg, source.batch_var_bg)
     assert same.x_size_b.tolist() == source.x_size_b.tolist()
@@ -313,6 +356,12 @@ def test_load_moments_from_another_model_with_the_same_batches_or_pooled():
 
     with pytest.raises(ValueError, match="numbers of batches"):
         OnePassMeanVarStd(var_names_g=var_names, n_batch=2, output_path=None).load_moments_from(source)
+
+    # the statistics of 100 times the values
+    scaled = OnePassMeanVarStd(var_names_g=var_names, n_batch=4, output_path=None)
+    scaled.load_moments_from(source, scale=100.0)
+    torch.testing.assert_close(scaled.batch_mean_bg, 100 * source.batch_mean_bg)
+    torch.testing.assert_close(scaled.batch_var_bg, 1e4 * source.batch_var_bg)
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])

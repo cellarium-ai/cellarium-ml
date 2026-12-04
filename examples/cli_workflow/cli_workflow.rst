@@ -57,13 +57,8 @@ Add :class:`~cellarium.ml.transforms.NormalizeTotal` and :class:`~cellarium.ml.t
     >         target_count: 10_000
     >     - cellarium.ml.transforms.Log1p
 
-Change :class:`~cellarium.ml.models.OnePassMeanVarStd`'s algorithm to ``shifted_data``:
-
-.. code-block:: diff
-
-    <       algorithm: naive
-    ---
-    >       algorithm: shifted_data
+There is no :class:`~cellarium.ml.transforms.Densify`: :class:`~cellarium.ml.models.OnePassMeanVarStd` (like the two
+transforms) reads the sparse counts as they are, which is much faster than densifying them.
 
 data
 ~~~~
@@ -83,7 +78,7 @@ Configure the :class:`~cellarium.ml.data.DistributedAnnDataCollection`. Here we 
     >       obs_columns_to_validate:
     >         - total_mrna_umis
 
-Configure the ``DataLoader``. ``batch_keys`` have to include all input arguments to the transforms and the model. For example, :class:`~cellarium.ml.transforms.NormalizeTotal`'s arguments are ``x_ng`` and ``total_mrna_umis_n``, :class:`~cellarium.ml.transforms.Log1p`'s argument is ``x_ng``, and :class:`~cellarium.ml.models.OnePassMeanVarStd`'s arguments are ``x_ng`` and ``var_names_g``:
+Configure the ``DataLoader``. ``batch_keys`` have to include all input arguments to the transforms and the model. For example, :class:`~cellarium.ml.transforms.NormalizeTotal`'s arguments are ``x_ng`` and ``total_mrna_umis_n``, :class:`~cellarium.ml.transforms.Log1p`'s argument is ``x_ng``, and :class:`~cellarium.ml.models.OnePassMeanVarStd`'s arguments are ``x_ng`` and ``var_names_g``. The counts are sent to the accelerator as a sparse CSR tensor:
 
 .. code-block:: diff
 
@@ -94,7 +89,7 @@ Configure the ``DataLoader``. ``batch_keys`` have to include all input arguments
     >   batch_keys:
     >     x_ng:
     >       attr: X
-    >       convert_fn: cellarium.ml.utilities.data.densify
+    >       convert_fn: cellarium.ml.utilities.data.to_torch_sparse_csr
     >     var_names_g:
     >       attr: var_names
     >     total_mrna_umis_n:

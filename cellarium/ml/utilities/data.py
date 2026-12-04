@@ -209,8 +209,10 @@ def to_torch_sparse_csr(x: scipy.sparse.spmatrix) -> torch.Tensor:
     :class:`~cellarium.ml.transforms.Filter` cpu_transform is in the pipeline and the full
     (unfiltered) gene set should still be transferred sparsely.  The resulting
     :class:`torch.sparse_csr_tensor` is placed in shared memory by dataloader workers
-    for zero-copy transfer to the main process, then moved to GPU and densified by
-    :class:`~cellarium.ml.transforms.Densify`.
+    for zero-copy transfer to the main process, then moved to GPU and either densified by
+    :class:`~cellarium.ml.transforms.Densify` or used as it is by the transforms and models that take
+    sparse counts (:class:`~cellarium.ml.transforms.NormalizeTotal`, :class:`~cellarium.ml.transforms.Log1p`,
+    :class:`~cellarium.ml.models.OnePassMeanVarStd`, :class:`~cellarium.ml.models.HVGSeuratV3`).
 
     Args:
         x: Sparse matrix.  Converted to CSR format if not already.
@@ -248,16 +250,79 @@ def to_torch_sparse_coo(x: scipy.sparse.spmatrix) -> torch.Tensor:
     -> GPU transfer sparse instead of densifying on CPU. Densified by
     :class:`~cellarium.ml.transforms.Densify`, same as ``to_torch_sparse_csr``.
 
+    The matrix must be in scipy's canonical format (the column indices of each row strictly increasing: sorted, and
+    without duplicates), as the matrices of deltacells datasets and of h5ad files normally are. Its entries are then
+    already in the order of a coalesced tensor, so the tensor is marked coalesced rather than coalesced by sorting
+    them (which takes ten times longer). The models that read the sparse counts check the format (see
+    :class:`~cellarium.ml.models.OnePassMeanVarStd`).
+
     Args:
-        x: Sparse matrix.  Converted to COO format if not already.
+        x: Sparse matrix in canonical format.  Converted to CSR (which it normally is already) and then to COO, so
+            that the entries are in row-major order.
 
     Returns:
-        A coalesced :class:`torch.sparse_coo_tensor` on CPU.
+        A :class:`torch.sparse_coo_tensor` on CPU, marked coalesced.
     """
-    coo = x.tocoo()
+    coo = x.tocsr().tocoo()
     indices = torch.from_numpy(np.vstack([coo.row, coo.col]).astype(np.int64))
     values = torch.from_numpy(coo.data.astype(np.float32, copy=False))
-    return torch.sparse_coo_tensor(indices, values, size=coo.shape, dtype=torch.float32, device="cpu").coalesce()
+    return torch.sparse_coo_tensor(
+        indices, values, size=coo.shape, dtype=torch.float32, device="cpu", is_coalesced=True
+    )
+
+
+def sparse_rows_cols_values(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    The row index, column index and value of each stored entry of a sparse CSR or COO tensor, on its device, in the
+    order that they are stored (for a COO tensor that is not coalesced, its entries as they are).
+
+    Args:
+        x: A 2-d tensor with ``torch.sparse_csr`` or ``torch.sparse_coo`` layout.
+
+    Returns:
+        ``(row, col, values)``, each of length ``nnz``. ``row`` is int64; ``col`` has the dtype of the tensor's
+        column indices (int32 for :func:`to_torch_sparse_csr`).
+    """
+    values = sparse_values(x)
+    if x.layout == torch.sparse_csr:
+        crow = x.crow_indices()
+        row = torch.repeat_interleave(torch.arange(x.shape[0], device=x.device), crow[1:] - crow[:-1])
+        return row, x.col_indices(), values
+    indices = x._indices()
+    return indices[0], indices[1], values
+
+
+def sparse_values(x: torch.Tensor) -> torch.Tensor:
+    """
+    The stored values of a sparse CSR or COO tensor (for a COO tensor that is not coalesced, its entries as they are),
+    in the order of :func:`sparse_rows_cols_values`.
+
+    Args:
+        x: A 2-d tensor with ``torch.sparse_csr`` or ``torch.sparse_coo`` layout.
+    """
+    if x.layout == torch.sparse_csr:
+        return x.values()
+    if x.layout == torch.sparse_coo:
+        return x._values()
+    raise ValueError(f"Expected a tensor with `torch.sparse_csr` or `torch.sparse_coo` layout. Got {x.layout}")
+
+
+def sparse_with_values(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """
+    A sparse tensor with the layout, shape and indices of ``x`` and the stored values ``values`` (in the order of
+    :func:`sparse_rows_cols_values`). Use it for an operation that maps zero to zero, done on the values only.
+
+    Args:
+        x: A 2-d tensor with ``torch.sparse_csr`` or ``torch.sparse_coo`` layout.
+        values: The new values, one for each stored entry of ``x``.
+    """
+    with warnings.catch_warnings(), torch.sparse.check_sparse_tensor_invariants(False):
+        warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta state")
+        if x.layout == torch.sparse_csr:
+            return torch.sparse_csr_tensor(x.crow_indices(), x.col_indices(), values, size=x.shape)
+        if x.layout == torch.sparse_coo:
+            return torch.sparse_coo_tensor(x._indices(), values, size=x.shape, is_coalesced=x.is_coalesced())
+    raise ValueError(f"Expected a tensor with `torch.sparse_csr` or `torch.sparse_coo` layout. Got {x.layout}")
 
 
 def to_scipy_csr(x: torch.Tensor) -> scipy.sparse.csr_matrix:

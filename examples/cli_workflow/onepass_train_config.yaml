@@ -58,7 +58,6 @@ trainer:
   default_root_dir: /tmp/test_examples/onepass
 model:
   transforms:
-    - cellarium.ml.transforms.Densify
     - class_path: cellarium.ml.transforms.NormalizeTotal
       init_args:
         target_count: 10_000
@@ -66,7 +65,6 @@ model:
   model:
     class_path: cellarium.ml.models.OnePassMeanVarStd
     init_args:
-      algorithm: shifted_data
       output_path: /tmp/test_examples/onepass/onepass.csv
   optim_fn: null
   optim_kwargs: null

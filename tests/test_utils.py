@@ -13,7 +13,9 @@ from cellarium.ml.utilities.data import (
     batch_categories_to_codes,
     categories_to_codes,
     categories_to_product_codes,
+    sparse_rows_cols_values,
     sparse_tensor_to_scipy_csr,
+    sparse_with_values,
     to_torch_sparse_coo,
     to_torch_sparse_csr,
 )
@@ -25,6 +27,34 @@ def test_sparse_tensor_to_scipy_csr(to_torch_sparse):
     result = sparse_tensor_to_scipy_csr(to_torch_sparse(x))
     assert isinstance(result, scipy.sparse.csr_matrix)
     np.testing.assert_array_equal(result.toarray(), x.toarray())
+
+
+def test_to_torch_sparse_coo_of_a_canonical_matrix_is_coalesced():
+    """The tensor is marked coalesced without sorting, so its entries must be those that coalescing would give."""
+    x = scipy.sparse.random(7, 9, density=0.4, format="csr", dtype=np.float32, random_state=1)
+    coo = to_torch_sparse_coo(x)
+
+    assert coo.is_coalesced()
+    coalesced = torch.sparse_coo_tensor(coo._indices(), coo._values(), size=coo.shape).coalesce()
+    torch.testing.assert_close(coo.indices(), coalesced.indices())
+    torch.testing.assert_close(coo.values(), coalesced.values())
+    np.testing.assert_array_equal(coo.to_dense().numpy(), x.toarray())
+
+
+@pytest.mark.parametrize("to_torch_sparse", [to_torch_sparse_csr, to_torch_sparse_coo])
+def test_sparse_rows_cols_values_and_with_values(to_torch_sparse):
+    x = scipy.sparse.random(5, 4, density=0.5, format="csr", dtype=np.float32, random_state=2)
+    tensor = to_torch_sparse(x)
+
+    row, col, values = sparse_rows_cols_values(tensor)
+    coo = x.tocoo()
+    np.testing.assert_array_equal(row.numpy(), coo.row)
+    np.testing.assert_array_equal(col.numpy(), coo.col)
+    np.testing.assert_array_equal(values.numpy(), coo.data)
+
+    doubled = sparse_with_values(tensor, 2 * values)
+    assert doubled.layout == tensor.layout
+    np.testing.assert_array_equal(doubled.to_dense().numpy(), 2 * x.toarray())
 
 
 def test_sparse_tensor_to_scipy_csr_rejects_dense_tensors():
