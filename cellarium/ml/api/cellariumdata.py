@@ -4,7 +4,6 @@
 import copy
 import inspect
 import json
-import logging
 import math
 import os
 import re
@@ -723,21 +722,22 @@ def _clean_up_after_interrupt(error: BaseException, module: CellariumModule, sig
 
 
 @contextmanager
-def _showing_logs(name: str) -> Iterator[None]:
-    """Show the ``INFO`` messages of the logger ``name`` (such as the progress that deltacells logs) for the time of the
-    context: through the handlers that logging has been set up with, or else on stderr."""
-    logger = logging.getLogger(name)
-    level = logger.level
-    handler = None if logger.hasHandlers() else logging.StreamHandler()
-    if handler is not None:
-        logger.addHandler(handler)
-    logger.setLevel(min(level or logging.INFO, logging.INFO))
+def _progress_bar(desc: str, unit: str) -> Iterator[Callable[[int, int], None]]:
+    """A callback ``(done, total)`` that shows the progress on a tqdm bar, made at its first call (so that nothing is
+    shown if there is nothing to do) and closed at the end of the context."""
+    bar: tqdm | None = None
+
+    def update(done: int, total: int) -> None:
+        nonlocal bar
+        if bar is None:
+            bar = tqdm(total=total, desc=desc, unit=unit)
+        bar.update(done - bar.n)
+
     try:
-        yield
+        yield update
     finally:
-        logger.setLevel(level)
-        if handler is not None:
-            logger.removeHandler(handler)
+        if bar is not None:
+            bar.close()
 
 
 class LazyObs:
@@ -933,11 +933,11 @@ class DeltaCellsLazyObs:
         Fetch the ``columns`` (default: all, the obs names included) to the local cache of the dataset, if they are not
         there yet, and return those that were fetched. A column is fetched the first time it is read anyway, but that
         is a pass over the obs of all the tiles of the dataset for each column, while this is one pass for all of them.
-        The progress is shown (in tenths of the tiles).
+        The progress is shown on a progress bar.
         """
         columns = self._store.columns if columns is None else list(columns)
-        with _showing_logs("deltacells.obs"):
-            return self._store.localize(columns)
+        with _progress_bar("Fetching obs columns", unit="tile") as progress:
+            return self._store.localize(columns, progress=progress)
 
     @property
     def columns(self) -> list[str]:
