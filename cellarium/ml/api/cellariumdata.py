@@ -1518,6 +1518,8 @@ class CellariumData:
         staging_dir: str | None = None,
         deltacells_kwargs: dict[str, Any] | None = None,
         filesystem: Any = None,
+        level: int = 9,
+        num_workers: int | None = None,
         **writer_kwargs: Any,
     ) -> "CellariumDataView":
         """
@@ -1527,7 +1529,8 @@ class CellariumData:
         reads what it needs.
 
         It is one pass over the shards that hold the cells (for a view of cells scattered over the data, a pass over all
-        of it), plus a look at a few tiles to sort the genes by total counts. Before that, the ``obs`` columns of a
+        of it), plus a look at a few tiles to sort the genes by total counts. The tiles are read, compressed and
+        written by ``num_workers`` processes in parallel. Before that, the ``obs`` columns of a
         deltacells dataset that are not in its local cache yet are fetched, all in one pass over its obs. The cells are
         written in their order in the data (which is shuffled, if the data is) with all of their ``obs`` and the
         ``var``; the cells of the original data are the same ones, so ``obs`` names are unchanged. ``X`` must hold
@@ -1553,7 +1556,11 @@ class CellariumData:
             deltacells_kwargs: Arguments for opening the new dataset, as for :class:`CellariumData` (by default those
                 this data was opened with, if it was read from a deltacells dataset).
             filesystem: An fsspec filesystem to upload with instead of ``gcsfs`` (for testing).
-            **writer_kwargs: Further arguments of :class:`deltacells.DatasetWriter`, for example ``level``.
+            level: The zstd level of the tiles: 9 makes files about 7% larger than deltacells' default of 19, which
+                takes about five times as long to compress (most of the time of writing, at that level).
+            num_workers: Worker processes that read, compress and write the tiles (default: the cores, limited so that
+                the tiles being written fit in about 70% of the available memory; 1 to do it all in this process).
+            **writer_kwargs: Further arguments of :class:`deltacells.DatasetWriter`, for example ``n_chunks``.
 
         Warns:
             UserWarning: Before anything is written, if the cells are grouped by a categorical ``obs`` column (as they
@@ -1572,6 +1579,8 @@ class CellariumData:
             staging_dir=staging_dir,
             filesystem=filesystem,
             cell_ids=self.cell_ids.to_numpy(),
+            level=level,
+            num_workers=num_workers,
             **writer_kwargs,
         )
         collection = DistributedDeltaCellsCollection(uri, **{**self._deltacells_kwargs, **(deltacells_kwargs or {})})
