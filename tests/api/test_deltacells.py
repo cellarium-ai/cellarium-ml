@@ -1,6 +1,7 @@
 # Copyright Contributors to the Cellarium project.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import logging
 import os
 from typing import Any
 
@@ -167,6 +168,29 @@ def test_obs_queries(dcdata, h5ad_paths):
     frame = obs.to_frame()
     assert list(frame.index) == list(range(len(expected)))
     assert list(frame.columns) == ["cell_type", "n_counts"]
+
+
+def test_obs_columns_are_fetched_together_with_the_progress_shown(dcdata, monkeypatch, caplog):
+    store = dcdata.obs._store
+    local_before = set(store.localized_columns())
+    calls: list[list[str]] = []
+    localize = store.localize
+
+    def spy(columns, **kwargs):
+        calls.append(list(columns))
+        return localize(columns, **kwargs)
+
+    monkeypatch.setattr(store, "localize", spy)
+    view = dcdata[np.arange(dcdata.n_obs) % 2 == 0]
+    view.sample_per_group(["cell_type", "n_counts"], n=1)
+    by_columns = [call for call in calls if {"cell_type", "n_counts"} & set(call)]
+    assert by_columns[0] == ["cell_type", "n_counts"]  # both in one pass, before either is read
+    assert "localizing obs columns" in caplog.text
+
+    fetched = view.obs.localize()  # the rest of the columns of the root, the obs names included
+    assert set(fetched) == set(store.columns) - local_before - {"cell_type", "n_counts"}
+    assert dcdata.obs.localize() == []
+    assert logging.getLogger("deltacells.obs").level == logging.NOTSET  # as it was
 
 
 def test_dataset_without_obs_names_is_rejected(h5ad_paths, tmp_path, deltacells_kwargs):

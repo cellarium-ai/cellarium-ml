@@ -225,7 +225,8 @@ def write_collection_to_deltacells(
             len(blocks), int(np.ceil(sort_genes_max_tiles * tile_size / mean_block)), max(sort_genes_max_tiles, 32)
         )
         totals = np.zeros(collection.n_vars)
-        for i in np.unique(np.linspace(0, len(blocks) - 1, n_picks).round().astype(np.int64)):
+        picks = np.unique(np.linspace(0, len(blocks) - 1, n_picks).round().astype(np.int64))
+        for i in tqdm(picks, desc="Sorting genes by total counts", unit="block"):
             start, stop = blocks[i]
             totals += np.asarray(convert(start, collection.read(np.arange(start, stop)))[0].sum(axis=0)).ravel()
         gene_order = np.argsort(-totals, kind="stable")

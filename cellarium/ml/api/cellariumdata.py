@@ -4,6 +4,7 @@
 import copy
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -721,6 +722,24 @@ def _clean_up_after_interrupt(error: BaseException, module: CellariumModule, sig
     release_unused_memory()
 
 
+@contextmanager
+def _showing_logs(name: str) -> Iterator[None]:
+    """Show the ``INFO`` messages of the logger ``name`` (such as the progress that deltacells logs) for the time of the
+    context: through the handlers that logging has been set up with, or else on stderr."""
+    logger = logging.getLogger(name)
+    level = logger.level
+    handler = None if logger.hasHandlers() else logging.StreamHandler()
+    if handler is not None:
+        logger.addHandler(handler)
+    logger.setLevel(min(level or logging.INFO, logging.INFO))
+    try:
+        yield
+    finally:
+        logger.setLevel(level)
+        if handler is not None:
+            logger.removeHandler(handler)
+
+
 class LazyObs:
     """
     A lazily-opened, queryable view over an `obs` parquet database written by
@@ -771,6 +790,12 @@ class LazyObs:
 
     def __len__(self) -> int:
         return self._get_dataset().count_rows()
+
+    def localize(self, columns: Sequence[str] | None = None) -> list[str]:
+        """Build the obs database from the h5ad files, if it is not built yet, so that the columns can be read; nothing
+        is fetched column by column (there is no column to return), as with :meth:`DeltaCellsLazyObs.localize`."""
+        self._get_dataset()
+        return []
 
     @property
     def columns(self) -> list[str]:
@@ -903,6 +928,17 @@ class DeltaCellsLazyObs:
     def __len__(self) -> int:
         return self._dadc.n_obs
 
+    def localize(self, columns: Sequence[str] | None = None) -> list[str]:
+        """
+        Fetch the ``columns`` (default: all, the obs names included) to the local cache of the dataset, if they are not
+        there yet, and return those that were fetched. A column is fetched the first time it is read anyway, but that
+        is a pass over the obs of all the tiles of the dataset for each column, while this is one pass for all of them.
+        The progress is shown (in tenths of the tiles).
+        """
+        columns = self._store.columns if columns is None else list(columns)
+        with _showing_logs("deltacells.obs"):
+            return self._store.localize(columns)
+
     @property
     def columns(self) -> list[str]:
         return [c for c in self._store.columns if c != self._NAMES]
@@ -1004,6 +1040,11 @@ class ViewLazyObs:
 
     def __len__(self) -> int:
         return len(self._positions)
+
+    def localize(self, columns: Sequence[str] | None = None) -> list[str]:
+        """Make the ``columns`` (default: all) of the root data local, in one pass (see
+        :meth:`DeltaCellsLazyObs.localize`), and return those that were fetched."""
+        return self._source.localize(columns)
 
     @property
     def columns(self) -> list[str]:
@@ -1486,10 +1527,11 @@ class CellariumData:
         reads what it needs.
 
         It is one pass over the shards that hold the cells (for a view of cells scattered over the data, a pass over all
-        of it), plus a look at a few tiles to sort the genes by total counts. The cells are written in their order in
-        the data (which is shuffled, if the data is) with all of their ``obs`` and the ``var``; the cells of the
-        original data are the same ones, so ``obs`` names are unchanged. ``X`` must hold integer counts from 0 to
-        2**31 - 1 (as deltacells requires), and if it does not nothing is written.
+        of it), plus a look at a few tiles to sort the genes by total counts. Before that, the ``obs`` columns of a
+        deltacells dataset that are not in its local cache yet are fetched, all in one pass over its obs. The cells are
+        written in their order in the data (which is shuffled, if the data is) with all of their ``obs`` and the
+        ``var``; the cells of the original data are the same ones, so ``obs`` names are unchanged. ``X`` must hold
+        integer counts from 0 to 2**31 - 1 (as deltacells requires), and if it does not nothing is written.
 
         The dataset also stores the :attr:`cell_ids` of its cells, as the ``obs`` column ``cellarium_cell_id``. The
         returned view has the same cells (and root indices) as these, so ``update_from`` works between them, and
@@ -1519,6 +1561,7 @@ class CellariumData:
                 should be about as diverse as all the cells. This reads the categorical ``obs`` columns (one at a time,
                 not the counts). The cells are not shuffled here; shuffle them first, for example with ``annslicer``.
         """
+        self.obs.localize()  # every column is written: fetch those that are not local in one pass, not one per column
         warn_if_cells_are_grouped(self.obs, tile_size)
         write_collection_to_deltacells(
             self._datamodule.dadc,
@@ -1920,6 +1963,7 @@ class CellariumData:
         if len(set(names)) != len(names):
             raise ValueError(f"The columns to group by are repeated: {names}.")
         obs_columns = set(self.obs.columns)
+        self.obs.localize([name for name in names if name in obs_columns])  # in one pass, not one for each column
         columns = []
         for name in names:
             if name in obs_columns and name in self.obs_computed:
