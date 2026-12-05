@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from tqdm.auto import tqdm
 
 _MIN_DIVERSITY = 0.1  # columns less diverse than this in the data (nearly one value) are not checked
 _MAX_TILE_MIXING = 0.5  # warn if the tiles are less than this fraction as diverse as the data
@@ -72,13 +73,16 @@ def grouped_obs_columns(obs: Any, tile_size: int) -> list[tuple[str, float]]:
     """
     The categorical columns of ``obs`` (a lazy ``obs`` of :class:`~cellarium.ml.api.CellariumData`) whose tiles of
     ``tile_size`` consecutive cells are less than half as diverse as all the cells (see :func:`tile_mixing`), with
-    that fraction, from the most grouped. Columns with nearly one value are left out. Each categorical column is
-    read once, one at a time; no other column and no counts are read.
+    that fraction, from the most grouped. Columns with nearly one value are left out. The categorical columns are
+    fetched together (a deltacells dataset fetches those that are not local yet in one pass), then each is read once,
+    one at a time; no other column and no counts are read.
     """
     if len(obs) <= tile_size or tile_size < 2:  # one tile, or tiles too small to have a diversity
         return []
+    columns = obs.categorical_columns
+    obs.localize(columns)  # in one pass, not one for each column
     grouped = []
-    for column in obs.categorical_columns:
+    for column in tqdm(columns, desc="Checking the order of the cells", unit="column"):
         values = obs[column]
         if not isinstance(values.dtype, pd.CategoricalDtype):
             continue

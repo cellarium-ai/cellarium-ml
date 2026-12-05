@@ -220,7 +220,7 @@ def test_scvi_embeds_a_view_with_the_batch_column_it_was_trained_on(cdata):
 
 def test_collect_embeddings_chooses_the_modules(cdata, trained_pca):
     scvi(cdata, batch_key="cell_type", n_latent=2, max_epochs=1, accelerator="cpu")
-    assert {"pca", "scvi", "onepass"} <= set(cdata.trained_modules)
+    assert {"pca", "scvi", "onepass_norm1e4"} <= set(cdata.trained_modules)
 
     assert {k for k in cdata.to_anndata().obsm} == {"X_pca", "X_scvi"}  # `onepass` is not an embedding
     assert list(cdata.to_anndata(collect_embeddings=False).obsm) == []
@@ -233,7 +233,7 @@ def test_collect_embeddings_rejects_modules_that_are_not_trained_embeddings(cdat
     with pytest.raises(ValueError, match=r"no trained module 'scvi'.*Available"):
         cdata.to_anndata(collect_embeddings=["scvi"])
     with pytest.raises(ValueError, match="not one of the embedding models"):
-        cdata.to_anndata(collect_embeddings=["onepass"])
+        cdata.to_anndata(collect_embeddings=["onepass_norm1e4"])
 
 
 def test_an_embedding_that_fails_is_skipped_with_a_warning_unless_it_was_asked_for(cdata, trained_pca, monkeypatch):

@@ -449,6 +449,47 @@ def test_normalize_total_sparse_total_mrna_umis_n_override(x_counts_sparse, layo
     torch.testing.assert_close(out.to_dense(), expected)
 
 
+@pytest.mark.parametrize("layout", ["csr", "coo"])
+@pytest.mark.parametrize("given_total", [False, True])
+def test_normalize_total_torch_sparse_path_matches_dense(x_counts_sparse, layout, given_total):
+    """The path that sparse tensors on an accelerator take (here run on the cpu): normalizes the stored values."""
+    x_dense = torch.from_numpy(x_counts_sparse.toarray()).float()
+    total_mrna_umis_n = torch.arange(1, x_dense.shape[0] + 1).float() * 100 if given_total else None
+    normalize_total = NormalizeTotal(target_count=500, eps=0.5)
+    expected = normalize_total(x_dense, total_mrna_umis_n=total_mrna_umis_n)["x_ng"]
+
+    x = _SPARSE_LAYOUTS[layout](x_counts_sparse)
+    out = normalize_total._forward_torch_sparse(x, total_mrna_umis_n)["x_ng"]
+
+    assert out.layout == x.layout
+    torch.testing.assert_close(out.to_dense(), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs cuda")
+@pytest.mark.parametrize("layout", ["csr", "coo"])
+def test_normalize_total_and_log1p_on_sparse_cuda_tensors(x_counts_sparse, layout):
+    x_dense = torch.from_numpy(x_counts_sparse.toarray()).float()
+    expected = torch.log1p(NormalizeTotal()(x_dense)["x_ng"])
+
+    pipeline = CellariumPipeline([NormalizeTotal(), Log1p()])
+    out = pipeline({"x_ng": _SPARSE_LAYOUTS[layout](x_counts_sparse).cuda()})["x_ng"]
+
+    assert out.is_cuda and out.layout == (torch.sparse_csr if layout == "csr" else torch.sparse_coo)
+    torch.testing.assert_close(out.to_dense().cpu(), expected)
+
+
+@pytest.mark.parametrize("layout", _SPARSE_LAYOUTS)
+def test_log1p_sparse_matches_dense_and_stays_sparse(x_counts_sparse, layout):
+    x = _SPARSE_LAYOUTS[layout](x_counts_sparse)
+    before = x.toarray() if layout == "scipy" else x.to_dense().clone()
+
+    out = Log1p()(x)["x_ng"]
+
+    assert out.layout == (torch.sparse_coo if layout == "coo" else torch.sparse_csr)
+    torch.testing.assert_close(out.to_dense(), torch.log1p(torch.from_numpy(x_counts_sparse.toarray()).float()))
+    np.testing.assert_array_equal(x.toarray() if layout == "scipy" else x.to_dense(), before)  # input not modified
+
+
 def test_normalize_total_sparse_then_filter_then_log1p_matches_scanpy_order(x_counts_sparse):
     """Normalizing in front of the Filter uses the totals over all genes."""
     var_names_g = np.array([f"gene_{i}" for i in range(x_counts_sparse.shape[1])])

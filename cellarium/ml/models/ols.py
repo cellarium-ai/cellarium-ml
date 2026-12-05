@@ -186,6 +186,37 @@ class StreamingOrdinaryLeastSquares(CellariumModel, PredictMixin):
         self.Ysum_k += y_nk.sum(dim=0)
 
     @torch.no_grad()
+    def add_sums(
+        self,
+        XtX_gg: torch.Tensor,
+        XtY_gk: torch.Tensor,
+        Xsum_g: torch.Tensor,
+        Ysum_k: torch.Tensor,
+        n_obs: int,
+    ) -> None:
+        """
+        Add the sufficient statistics of some observations that the caller computed, as :meth:`update` adds those of
+        a minibatch: for targets that are never materialized, such as a transform of sparse data whose sums can be
+        computed from the stored entries only.
+
+        Args:
+            XtX_gg: :math:`X^T X`, of shape (n_features, n_features). In univariate mode only its diagonal (the sums
+                of squares of the features) is used.
+            XtY_gk: :math:`X^T Y`, of shape (n_features, n_targets).
+            Xsum_g: The sums of the features over the observations, of shape (n_features,).
+            Ysum_k: The sums of the targets over the observations, of shape (n_targets,).
+            n_obs: The number of observations.
+        """
+        if self.univariate:
+            self.Xsq_g += torch.diagonal(XtX_gg).to(self.Xsq_g)
+        else:
+            self.XtX_gg += XtX_gg.to(self.XtX_gg)
+        self.XtY_gk += XtY_gk.to(self.XtY_gk)
+        self.n_obs += n_obs
+        self.Xsum_g += Xsum_g.to(self.Xsum_g)
+        self.Ysum_k += Ysum_k.to(self.Ysum_k)
+
+    @torch.no_grad()
     def _warn_if_off_center(self) -> None:
         """Warn when a through-the-origin fit is being run on a feature far from zero."""
         n = int(self.n_obs.item())

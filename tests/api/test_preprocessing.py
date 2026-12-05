@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import anndata as ad
+import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
 import pytest
@@ -10,8 +11,17 @@ import torch
 
 from cellarium.ml import CellariumModule
 from cellarium.ml.api import CellariumData
+from cellarium.ml.api._data_transforms import (
+    NORMALIZED,
+    NORMALIZED_LOG1P,
+    RAW_COUNTS,
+    OnePassRecipe,
+    SeuratV3Recipe,
+    fit_or_reuse,
+)
 from cellarium.ml.api.preprocessing import highly_variable_genes, pseudobulk
 from cellarium.ml.models import HVGSeuratV3, OnePassMeanVarStd
+from cellarium.ml.transforms import Densify
 
 
 def _read_counts(cdata: CellariumData) -> ad.AnnData:
@@ -31,10 +41,14 @@ def test_highly_variable_genes_seurat_sets_hvg_and_returns_df(cdata):
     assert isinstance(hvg_df, pd.DataFrame)
     assert "highly_variable" in hvg_df.columns
     assert list(hvg_df.index) == list(cdata.datamodule.var_names_g)
-    assert isinstance(cdata.trained_modules["onepass"].module, CellariumModule)
+    assert isinstance(cdata.trained_modules["onepass_norm1e4"].module, CellariumModule)
 
     # highly_variable_genes() sets cdata.hvg as a side effect, aligned to the returned mask
     pd.testing.assert_series_equal(cdata.hvg, hvg_df["highly_variable"].astype(bool), check_names=False)
+
+
+# the statistics of the api functions, which the first pass over the data computes
+DEFAULT_STATISTICS = {"onepass_raw", "onepass_norm1e4", "onepass_norm1e4_log1p"}
 
 
 @pytest.mark.parametrize("flavor", ["seurat_v3", "kotliar"])
@@ -43,17 +57,17 @@ def test_highly_variable_genes_other_flavors_smoke(cdata, flavor):
 
     assert "highly_variable" in hvg_df.columns
     assert len(hvg_df) == len(cdata.datamodule.var_names_g)
-    (trained,) = cdata.trained_modules.values()
-    assert isinstance(trained.module, CellariumModule)
+    assert all(isinstance(trained.module, CellariumModule) for trained in cdata.trained_modules.values())
 
 
 @pytest.mark.parametrize(
-    "flavor, expected_key", [("seurat", "onepass"), ("kotliar", "onepass"), ("seurat_v3", "hvg_seurat_v3")]
+    "flavor, expected_key",
+    [("seurat", "onepass_norm1e4"), ("kotliar", "onepass_norm1e4"), ("seurat_v3", "hvg_seurat_v3")],
 )
 def test_highly_variable_genes_registers_trained_module(cdata, flavor, expected_key):
     highly_variable_genes(cdata, n_top_genes=10, flavor=flavor, accelerator="cpu")
 
-    assert set(cdata.trained_modules) == {expected_key}
+    assert set(cdata.trained_modules) == {expected_key} | DEFAULT_STATISTICS
     trained = cdata.trained_modules[expected_key]
     assert isinstance(trained.module, CellariumModule)
     assert trained.complete
@@ -63,7 +77,8 @@ def test_highly_variable_genes_registers_trained_module(cdata, flavor, expected_
 
 def test_highly_variable_genes_key_added(cdata):
     highly_variable_genes(cdata, n_top_genes=10, flavor="seurat", key_added="my_onepass", accelerator="cpu")
-    assert set(cdata.trained_modules) == {"my_onepass"}
+    # the module of the statistics asked for is stored under the key, in place of its own
+    assert set(cdata.trained_modules) == {"my_onepass"} | DEFAULT_STATISTICS - {"onepass_norm1e4"}
 
 
 def test_highly_variable_genes_invalid_flavor_raises(cdata):
@@ -83,12 +98,12 @@ def test_highly_variable_genes_seurat_with_batch_key_trains_and_restores_datamod
 
     hvg_df = highly_variable_genes(cdata, n_top_genes=10, flavor="seurat", batch_key="cell_type", accelerator="cpu")
 
-    module = cdata.trained_modules["onepass"].module
+    module = cdata.trained_modules["onepass_norm1e4_by_cell_type"].module
     assert isinstance(module.model, OnePassMeanVarStd)
     assert module.model.n_batch == 3  # "cell_type" has 3 categories in the synthetic fixture
     assert "highly_variable_nbatches" in hvg_df.columns
     assert hvg_df["highly_variable"].sum() == 10
-    assert cdata.trained_modules["onepass"].config["batch_key"] == "cell_type"
+    assert cdata.trained_modules["onepass_norm1e4_by_cell_type"].config["recipe"].batch_key == "cell_type"
 
     # side-effect-free: datamodule state restored to what it was before highly_variable_genes() ran
     assert set(datamodule.batch_keys.keys()) == original_batch_keys
@@ -107,7 +122,8 @@ def test_highly_variable_genes_seurat_matches_scanpy(cdata, batch_key):
         cdata, n_top_genes=n_top_genes, flavor="seurat", batch_key=batch_key, accelerator="cpu"
     )
 
-    model = cdata.trained_modules["onepass"].module.model
+    key = "onepass_norm1e4" if batch_key is None else f"onepass_norm1e4_by_{batch_key}"
+    model = cdata.trained_modules[key].module.model
     # scanpy's "means" are log1p of the means of the normalized counts and, with batches, averaged over the batches
     log_means = torch.log1p(model.mean_g) if batch_key is None else torch.log1p(model.batch_mean_bg).mean(dim=0)
     np.testing.assert_allclose(log_means.numpy(), adata.var["means"], rtol=1e-4)
@@ -121,26 +137,20 @@ def test_highly_variable_genes_seurat_matches_scanpy(cdata, batch_key):
 
 def test_highly_variable_genes_seurat_and_kotliar_share_one_onepass_fit(cdata, fits):
     highly_variable_genes(cdata, n_top_genes=10, flavor="seurat", accelerator="cpu")
-    trained = cdata.trained_modules["onepass"]
+    trained = cdata.trained_modules["onepass_norm1e4"]
     highly_variable_genes(cdata, n_top_genes=7, flavor="kotliar", accelerator="cpu")
     highly_variable_genes(cdata, n_top_genes=5, flavor="seurat", accelerator="cpu", key_added="again")
 
     assert len(fits) == 1
-    assert cdata.trained_modules["onepass"] is trained
+    assert cdata.trained_modules["onepass_norm1e4"] is trained
     assert cdata.trained_modules["again"] is trained
-    assert trained.config == {
-        "target_count": 10_000,
-        "eps": 1e-6,
-        "log1p": False,
-        "batch_key": None,
-        "normalize_total": True,
-    }
+    assert trained.config == {"recipe": OnePassRecipe()}
 
 
 def test_highly_variable_genes_onepass_with_batches_serves_a_call_without_but_not_the_reverse(cdata, fits):
     highly_variable_genes(cdata, n_top_genes=10, flavor="seurat", accelerator="cpu")
     highly_variable_genes(cdata, n_top_genes=10, flavor="seurat", batch_key="cell_type", accelerator="cpu")
-    assert [config["batch_key"] for config in fits] == [None, "cell_type"]
+    assert [recipes[0].batch_key for recipes in fits] == [None, "cell_type"]
 
     unbatched_df = highly_variable_genes(cdata, n_top_genes=10, flavor="kotliar", accelerator="cpu")
     assert len(fits) == 2
@@ -152,25 +162,41 @@ def test_highly_variable_genes_unbatched_after_batched_matches_a_fresh_fit(cdata
     reused_df = highly_variable_genes(cdata, n_top_genes=10, flavor="seurat", accelerator="cpu")
     assert len(fits) == 1
 
-    cdata._fit_cache.clear()
+    del cdata.trained_modules["onepass_norm1e4_by_cell_type"]
     fresh_df = highly_variable_genes(cdata, n_top_genes=10, flavor="seurat", accelerator="cpu")
-    assert len(fits) == 2
+    assert fits[1] == [OnePassRecipe()]
 
-    # the two fits sum their float32 accumulators in a different order, which moves a normalized dispersion by ~1e-6
-    # (an absolute tolerance is needed for the values that are near zero)
-    pd.testing.assert_frame_equal(reused_df, fresh_df, rtol=1e-4, atol=1e-5)
+    # the statistics of all the cells pooled from those of the batches are those of a fit without batches, to the
+    # rounding of the float32 normalization and of the float64 sums
+    pd.testing.assert_frame_equal(reused_df, fresh_df, rtol=1e-5, atol=1e-6)
 
 
 def test_highly_variable_genes_seurat_v3_reused_for_other_n_top_genes_but_exact_on_batch_key(cdata, fits):
     df_10 = highly_variable_genes(cdata, n_top_genes=10, flavor="seurat_v3", accelerator="cpu")
     df_5 = highly_variable_genes(cdata, n_top_genes=5, flavor="seurat_v3", accelerator="cpu")
-    assert len(fits) == 1
+    # the statistics of the raw counts (with the other default statistics), then the second epoch of seurat_v3
+    assert fits == [[RAW_COUNTS, NORMALIZED, NORMALIZED_LOG1P], [SeuratV3Recipe()]]
     assert df_10["highly_variable"].sum() == 10
     assert df_5["highly_variable"].sum() == 5
 
     highly_variable_genes(cdata, n_top_genes=10, flavor="seurat_v3", batch_key="cell_type", accelerator="cpu")
     highly_variable_genes(cdata, n_top_genes=10, flavor="seurat_v3", accelerator="cpu")
-    assert [config["batch_key"] for config in fits] == [None, "cell_type"]
+    assert fits[2:] == [[OnePassRecipe(normalize_total=False, batch_key="cell_type")], [SeuratV3Recipe("cell_type")]]
+
+
+def test_highly_variable_genes_seurat_v3_after_cnmf_statistics_reads_the_data_once(cdata, fits):
+    # the statistics that cnmf fits (the std of the raw counts) are the first epoch of seurat_v3
+    fit_or_reuse(cdata, RAW_COUNTS, accelerator="cpu")
+    reused_df = highly_variable_genes(cdata, n_top_genes=10, flavor="seurat_v3", batch_key=None, accelerator="cpu")
+    assert fits[1:] == [[SeuratV3Recipe()]]
+
+    # the same genes as a model that trains its own two epochs
+    model = HVGSeuratV3(var_names_g=cdata.datamodule.var_names_g, n_top_genes=10, output_path=None)
+    module = CellariumModule(transforms=[Densify()], model=model)
+    trainer = pl.Trainer(accelerator="cpu", devices=1, max_epochs=2, logger=False, enable_checkpointing=False)
+    trainer.fit(module, cdata.datamodule)
+    two_epochs_df = model._compute_hvg_df(n_top_genes=10)
+    pd.testing.assert_frame_equal(reused_df, two_epochs_df, rtol=1e-6, atol=1e-9)
 
 
 @pytest.mark.parametrize(
@@ -182,11 +208,14 @@ def test_highly_variable_genes_seurat_v3_picks_the_accumulator_dtype_from_the_de
     cdata, monkeypatch, device, expected_dtype
 ):
     # the device is faked: only the model's dtype is looked at (the fit itself runs on the cpu)
-    monkeypatch.setattr("cellarium.ml.api.preprocessing.hvg.resolve_device", lambda accelerator: torch.device(device))
+    monkeypatch.setattr("cellarium.ml.api._data_transforms.resolve_device", lambda accelerator: torch.device(device))
     highly_variable_genes(cdata, n_top_genes=10, flavor="seurat_v3", accelerator="cpu")
     model = cdata.trained_modules["hvg_seurat_v3"].module.model
     assert isinstance(model, HVGSeuratV3)
     assert model.accumulator_dtype == expected_dtype
+    onepass = cdata.trained_modules["onepass_raw"].module.model
+    assert isinstance(onepass, OnePassMeanVarStd)
+    assert onepass.accumulator_dtype == expected_dtype
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires MPS")
@@ -198,8 +227,8 @@ def test_highly_variable_genes_seurat_v3_runs_on_mps(cdata, monkeypatch):
     # differs by about 1% for one gene: on data this small the LOESS fit of genes with equal means is sensitive to
     # the rounding of the means (the precision of float32 against float64 is tested on larger data in
     # tests/test_hvg_seurat_v3.py)
-    cdata._fit_cache.clear()
-    monkeypatch.setattr("cellarium.ml.api.preprocessing.hvg.resolve_device", lambda accelerator: torch.device("mps"))
+    cdata.trained_modules.clear()
+    monkeypatch.setattr("cellarium.ml.api._data_transforms.resolve_device", lambda accelerator: torch.device("mps"))
     cpu_df = highly_variable_genes(cdata, n_top_genes=10, flavor="seurat_v3", batch_key="cell_type", accelerator="cpu")
     np.testing.assert_allclose(mps_df["variances_norm"], cpu_df["variances_norm"], rtol=1e-3, atol=1e-3)
 
@@ -218,7 +247,7 @@ def test_highly_variable_genes_seurat_v3_with_batch_key_trains_and_restores_data
 
     hvg_df = highly_variable_genes(cdata, n_top_genes=10, flavor="seurat_v3", batch_key="cell_type", accelerator="cpu")
 
-    module = cdata.trained_modules["hvg_seurat_v3"].module
+    module = cdata.trained_modules["hvg_seurat_v3_by_cell_type"].module
     assert isinstance(module.model, HVGSeuratV3)
     assert module.model.use_batch_key is True
     assert module.model.n_batch == 3  # "cell_type" has 3 categories in the synthetic fixture
@@ -268,3 +297,34 @@ def test_pseudobulk_zscore_smoke(cdata):
 
     assert result.n_obs == 3
     assert result.n_vars == len(cdata.datamodule.var_names_g)
+
+
+@pytest.mark.parametrize("zscore", [False, True])
+def test_pseudobulk_matches_the_statistics_of_the_groups(cdata, zscore):
+    adata = _read_counts(cdata)
+    x = np.log1p(10_000 * adata.X / (adata.X.sum(axis=1, keepdims=True) + 1e-6))
+    if zscore:
+        x = (x - x.mean(0)) / (x.std(0, ddof=1) + 1e-4)
+
+    result = pseudobulk(
+        cdata, batch_key="cell_type", normalize_total=True, log1p=True, zscore=zscore, accelerator="cpu"
+    )
+
+    for group in result.obs_names:
+        in_group = (adata.obs["cell_type"] == group).to_numpy()
+        np.testing.assert_allclose(
+            result[group].layers["pseudobulk_mean"][0], x[in_group].mean(0), rtol=1e-4, atol=1e-5
+        )
+        # the sample standard deviation, as scanpy computes it
+        np.testing.assert_allclose(
+            result[group].layers["pseudobulk_std"][0], x[in_group].std(0, ddof=1), rtol=1e-4, atol=1e-5
+        )
+        assert result.obs.loc[group, "n_cells"] == in_group.sum()
+
+
+def test_pseudobulk_reuses_its_statistics_and_zscores_without_another_pass(cdata, fits):
+    pseudobulk(cdata, batch_key="cell_type", log1p=True, accelerator="cpu")
+    pseudobulk(cdata, batch_key="cell_type", log1p=True, zscore=True, accelerator="cpu")
+    assert len(fits) == 1
+    assert fits[0][0] == OnePassRecipe(normalize_total=False, log1p=True, batch_key="cell_type")
+    assert "onepass_raw_log1p_by_cell_type" in cdata.trained_modules

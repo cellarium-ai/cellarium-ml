@@ -7,7 +7,7 @@ from typing import Literal
 import lightning.pytorch as pl
 
 from cellarium.ml import CellariumModule
-from cellarium.ml.api._data_transforms import OnePassRecipe, fit_or_reuse
+from cellarium.ml.api._data_transforms import NORMALIZED_LOG1P, fit_or_reuse
 from cellarium.ml.api.cellariumdata import CellariumData, fit_and_register
 from cellarium.ml.models import IncrementalPCA, OnePassMeanVarStd
 from cellarium.ml.transforms import Filter, ZScore
@@ -45,7 +45,7 @@ def pca(
         interrupted, the partially trained module is stored the same way, marked ``complete=False``.
     """
     # the same preprocessing defines the statistics for z-scoring and the transforms in front of the PCA
-    recipe = OnePassRecipe(log1p=True)
+    recipe = NORMALIZED_LOG1P
     cpu_transforms = recipe.cpu_transforms()
     transforms = recipe.transforms()
 

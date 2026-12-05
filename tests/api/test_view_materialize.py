@@ -17,7 +17,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-from cellarium.ml.api import _view_collections
+from cellarium.ml.api import _view_collections, deltacells_store
 from cellarium.ml.api._view_collections import (
     RamCollection,
     dropped_obs_warning,
@@ -607,6 +607,35 @@ def test_to_deltacells_reads_each_shard_of_a_scattered_view_in_its_own_reads(cda
     pytest.importorskip("deltacells._core")
     collection = cdata[POSITIONS].datamodule.dadc
     reads = _record_reads(monkeypatch, collection.source)
-    write_collection_to_deltacells(collection, str(tmp_path / "scattered"), tile_size=5, level=3)
+    # in this process, where the reads are recorded (the workers read in the same way)
+    write_collection_to_deltacells(collection, str(tmp_path / "scattered"), tile_size=5, level=3, num_workers=1)
+    assert len(reads) > len(collection.limits)  # the tiles were read, not only the first shard and the gene order's
     for read in reads:
         assert len(set(np.searchsorted(collection.source.limits, read, side="right"))) == 1
+
+
+@pytest.mark.parametrize("tile_size", [1, 4, 13])
+def test_worker_processes_write_the_same_dataset_as_one_process(cdata, tmp_path, tile_size):
+    pytest.importorskip("deltacells._core")
+    collection = cdata[POSITIONS].datamodule.dadc
+    files = {}
+    for workers in (1, 3):
+        out = tmp_path / f"workers{workers}"
+        write_collection_to_deltacells(collection, str(out), tile_size=tile_size, level=3, num_workers=workers)
+        files[workers] = {path.relative_to(out): path.read_bytes() for path in out.rglob("*") if path.is_file()}
+    assert files[1] == files[3]
+
+
+@pytest.mark.parametrize(
+    "limits, n, tile_size, expected",
+    [
+        # a view of cells scattered over many shards: one tile per task
+        (list(range(2, 101, 2)), 100, 20, [(k, k + 1) for k in range(5)]),
+        # shards of many tiles: a task for each shard
+        ([100, 200, 250], 250, 10, [(0, 10), (10, 20), (20, 25)]),
+        # tiles that straddle shards: cut at the ends of shards that are also ends of tiles
+        ([25, 50, 75, 100], 100, 10, [(0, 5), (5, 10)]),
+    ],
+)
+def test_the_tiles_are_written_in_tasks_that_share_few_shards(limits, n, tile_size, expected):
+    assert deltacells_store._tasks(limits, n, tile_size) == expected

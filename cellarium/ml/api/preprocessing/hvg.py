@@ -8,7 +8,6 @@ import pandas as pd
 from cellarium.ml.api._data_transforms import OnePassRecipe, SeuratV3Recipe, fit_or_reuse
 from cellarium.ml.api._datamodule_context import check_batch_key
 from cellarium.ml.api.cellariumdata import CellariumData
-from cellarium.ml.api.utils import resolve_device
 from cellarium.ml.models import HVGSeuratV3, OnePassMeanVarStd
 from cellarium.ml.preprocessing import kotliar_compute_highly_variable_genes, seurat_compute_highly_variable_genes
 
@@ -35,10 +34,11 @@ def highly_variable_genes(
             ignored. Supported when ``flavor`` is ``"seurat_v3"`` or ``"seurat"``; raises ``ValueError`` if given
             together with ``"kotliar"``. Injected into ``cdata.datamodule.batch_keys`` as ``"batch_index_n"``
             for the duration of training.
-        key_added: The key under which the trained module is stored in ``cdata.trained_modules``, replacing any
-            module already there under that key. Defaults to the kind of model trained: ``"hvg_seurat_v3"`` for
-            ``flavor="seurat_v3"`` and ``"onepass"`` (a :class:`OnePassMeanVarStd`) for ``"seurat"`` and
-            ``"kotliar"``.
+        key_added: A key under which the trained module is also stored in ``cdata.trained_modules``, replacing any
+            module already there under that key. A newly trained module is stored under ``key_added`` instead of
+            its default key, which names the statistics: for example ``"hvg_seurat_v3"`` (or
+            ``"hvg_seurat_v3_by_<batch_key>"``) for ``flavor="seurat_v3"`` and ``"onepass_norm1e4"`` (a
+            :class:`OnePassMeanVarStd` of the counts normalized to 10,000) for ``"seurat"`` and ``"kotliar"``.
         log1p: Whether to apply log1p transformation before computing HVGs.
         normalize_total: Whether to normalize total counts before computing HVGs.
         target_count: The target count for normalization.
@@ -52,7 +52,11 @@ def highly_variable_genes(
     Note:
         The trained models are the statistics of the data, not of the flavor or ``n_top_genes``: a model already
         trained for the same statistics (for example by an earlier call with another ``n_top_genes`` or flavor) is
-        reused instead of reading the data again. The ``"seurat"`` and ``"kotliar"`` flavors share a model.
+        reused instead of reading the data again. The ``"seurat"`` and ``"kotliar"`` flavors share a model. The
+        first of the two epochs of ``"seurat_v3"`` is the mean and variance of the raw counts
+        (``trained_modules["onepass_raw"]``, which :func:`~cellarium.ml.api.tools.cnmf` also uses): if that is
+        already computed, ``"seurat_v3"`` reads the data once. A pass that computes a mean and variance computes
+        those that other api functions use, too (see :func:`~cellarium.ml.api.preprocessing.pseudobulk`).
 
         When ``batch_key`` is given, temporarily mutates ``cdata.datamodule`` (injecting a
         ``"batch_index_n"`` batch key and restricting ``obs_columns_to_validate`` to ``batch_key``)
@@ -73,13 +77,7 @@ def highly_variable_genes(
 
     if flavor == "seurat_v3":
         trained = fit_or_reuse(
-            cdata,
-            SeuratV3Recipe(batch_key=batch_key),
-            accelerator,
-            key_added="hvg_seurat_v3" if key_added is None else key_added,
-            n_top_genes=n_top_genes,
-            # MPS has no float64
-            accumulator_dtype="float32" if resolve_device(accelerator).type == "mps" else "float64",
+            cdata, SeuratV3Recipe(batch_key=batch_key), accelerator, key_added=key_added, n_top_genes=n_top_genes
         )
         model = trained.module.model
         assert isinstance(model, HVGSeuratV3)
@@ -91,12 +89,7 @@ def highly_variable_genes(
             normalize_total=normalize_total,
             target_count=target_count,
         )
-        trained = fit_or_reuse(
-            cdata,
-            onepass,
-            accelerator,
-            key_added="onepass" if key_added is None else key_added,
-        )
+        trained = fit_or_reuse(cdata, onepass, accelerator, key_added=key_added)
         model = trained.module.model
         assert isinstance(model, OnePassMeanVarStd)
         if flavor == "seurat":

@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import glob
+import multiprocessing as mp
 import os
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -11,14 +14,18 @@ import pandas as pd
 import scipy.sparse as sp
 from deltacells.convert import convert_h5ad
 from deltacells.obs import ObsSchema
-from deltacells.writer import DatasetWriter
+from deltacells.staging import BYTES_PER_NNZ
+from deltacells.writer import DatasetWriter, write_tile_file
 from tqdm import tqdm
 
 from cellarium.ml.api._cell_ids import CELL_ID_COLUMN
-from cellarium.ml.api._view_collections import _obs_frame, read_blocks, shard_blocks
+from cellarium.ml.api._view_collections import _obs_frame, available_memory_bytes, read_blocks, shard_blocks
 
 _GCS_PREFIX = "gs://"
 _MAX_COUNT = 2**31 - 1  # the largest count that deltacells can store
+_MIN_SHARDS_PER_TASK = 8  # a task of the workers is cut off inside a shard only once it reads this many (see `_tasks`)
+_WORKER_BASE_BYTES = 400 * 2**20  # a worker's memory, besides about BYTES_PER_NNZ bytes per nonzero of its tile
+_MEMORY_FRACTION = 0.7  # of the available memory, that the workers may use
 
 
 def _check_h5ad_paths(h5ad_paths: Sequence[str]) -> list[str]:
@@ -136,6 +143,171 @@ def create_deltacells_dataset(
     return output
 
 
+def _cells_to_write(batch: Any, start: int, cell_ids: np.ndarray | None) -> tuple[sp.csr_matrix, pd.DataFrame]:
+    """The counts and the ``obs`` (with the obs names, and the cell IDs if any) of a batch of the cells ``start``,
+    ``start + 1``, ... of a collection, as they are written. Raises if the counts are not integers that deltacells can
+    store."""
+    x = sp.csr_matrix(batch.X)
+    if x.nnz and (x.data.min() < 0 or x.data.max() > _MAX_COUNT or np.any(x.data != np.round(x.data))):
+        raise ValueError(
+            f"The cells {start} to {start + x.shape[0]} do not hold integer counts from 0 to "
+            f"{_MAX_COUNT}, which deltacells requires."
+        )
+    obs = _obs_frame(batch)
+    obs["obs_names"] = np.asarray(obs.index, dtype=str)
+    if cell_ids is not None:
+        obs[CELL_ID_COLUMN] = cell_ids[start : start + x.shape[0]]
+    return x, obs.reset_index(drop=True)
+
+
+def _tiles(
+    collection: Any, blocks: list[tuple[int, int]], tile_size: int, cell_ids: np.ndarray | None
+) -> Iterator[tuple[sp.csr_matrix, pd.DataFrame]]:
+    """The cells of the consecutive ``blocks`` of ``collection`` (each in one shard; see
+    :func:`~cellarium.ml.api._view_collections.shard_blocks`), read block by block, in tiles of ``tile_size`` cells
+    (the last one may have fewer), with their ``obs`` (see :func:`_cells_to_write`)."""
+    xs: list[sp.csr_matrix] = []
+    frames: list[pd.DataFrame] = []
+    n_pending = 0
+    for start, _, batch in read_blocks(collection, blocks, progress=False):
+        x, obs = _cells_to_write(batch, start, cell_ids)
+        xs.append(x)
+        frames.append(obs)
+        n_pending += x.shape[0]
+        if n_pending < tile_size:
+            continue
+        all_x = sp.vstack(xs, format="csr")
+        all_obs = pd.concat(frames, ignore_index=True)
+        lower = 0
+        while n_pending - lower >= tile_size:
+            yield all_x[lower : lower + tile_size], all_obs.iloc[lower : lower + tile_size].reset_index(drop=True)
+            lower += tile_size
+        n_pending -= lower
+        xs, frames = ([all_x[lower:]], [all_obs.iloc[lower:]]) if n_pending else ([], [])
+    if n_pending:
+        yield sp.vstack(xs, format="csr"), pd.concat(frames, ignore_index=True)
+
+
+def _tasks(limits: Sequence[int], n: int, tile_size: int) -> list[tuple[int, int]]:
+    """
+    The tiles of ``tile_size`` of the ``n`` cells of a collection whose shards end at ``limits``, as the tasks of the
+    workers that write them: runs of consecutive tiles ``(first, stop)``. A shard that holds cells of two tasks is read
+    by both, so a task is cut off inside a shard only once it reads at least ``_MIN_SHARDS_PER_TASK`` shards, which
+    keeps the extra reading to about ``1 / _MIN_SHARDS_PER_TASK``; it is cut off at the end of a shard in any case.
+    So a view of cells scattered over many shards is written one tile per task, and the tiles of a file of many tiles
+    are written by one task.
+    """
+    ends = np.asarray(limits, dtype=np.int64)
+    shard_ends = set(ends.tolist())
+    n_tiles = -(-n // tile_size)
+    tasks = []
+    first = 0
+    for k in range(1, n_tiles):
+        boundary = k * tile_size
+        # the shards that the cells `first * tile_size` to `boundary - 1` lie in
+        n_shards = (
+            1
+            + np.searchsorted(ends, boundary - 1, side="right")
+            - np.searchsorted(ends, first * tile_size, side="right")
+        )
+        if boundary in shard_ends or n_shards >= _MIN_SHARDS_PER_TASK:
+            tasks.append((first, k))
+            first = k
+    tasks.append((first, n_tiles))
+    return tasks
+
+
+@dataclass
+class _WriteJob:
+    """What the tasks of writing the tiles of a dataset need (see :func:`_write_tiles`)."""
+
+    collection: Any
+    blocks: np.ndarray  # (start, stop) of the runs of cells that are read, each in one shard (`shard_blocks`)
+    tile_size: int
+    cell_ids: np.ndarray | None
+    schema: ObsSchema
+    root: str  # where the tile files are written (the dataset's directory, or its scratch directory)
+    gene_order: np.ndarray | None
+    n_chunks: int
+    level: int
+    threads: int
+
+
+_job: _WriteJob | None = None  # the job of a worker process (see `_tile_writers`)
+
+
+def _set_job(job: _WriteJob | None) -> None:
+    global _job
+    _job = job
+
+
+def _write_tiles(task: tuple[int, int]) -> list[tuple[int, int, int, Any]]:
+    """Write the tiles ``first`` to ``stop - 1`` (``task``) of the job of this process: read their cells shard by shard,
+    and write each tile's file. Returns, for each tile, what :meth:`deltacells.DatasetWriter.commit_tile` takes:
+    ``(n_cells, nnz, n_bytes, obs)``, with ``obs`` an Arrow table of the job's schema."""
+    job = _job
+    assert job is not None, "no job was set in this process"
+    first, stop = task
+    lower, upper = first * job.tile_size, min(stop * job.tile_size, len(job.collection))
+    # the blocks that hold cells of these tiles, cut at their first and last cells
+    blocks = job.blocks[
+        np.searchsorted(job.blocks[:, 1], lower, side="right") : np.searchsorted(job.blocks[:, 0], upper, side="left")
+    ]
+    blocks = np.clip(blocks, lower, upper)
+    written = []
+    tiles = _tiles(job.collection, [(int(a), int(b)) for a, b in blocks], job.tile_size, job.cell_ids)
+    for index, (x, obs) in enumerate(tiles, start=first):
+        n_cells, nnz, n_bytes = write_tile_file(
+            job.root,
+            index,
+            x,
+            gene_order=job.gene_order,
+            n_chunks=job.n_chunks,
+            level=job.level,
+            threads=job.threads,
+        )
+        written.append((n_cells, nnz, n_bytes, job.schema.encode(obs)))
+    return written
+
+
+@contextmanager
+def _tile_writers(
+    job: _WriteJob, num_workers: int
+) -> Iterator[Callable[[list[tuple[int, int]]], Iterator[list[tuple[int, int, int, Any]]]]]:
+    """
+    A ``map`` of :func:`_write_tiles` over tasks, in order, with ``job``: in ``num_workers`` processes (forked where
+    the system can, so that they start at once with the job and the collection as they are here), or in this process
+    if ``num_workers`` is at most 1. The processes are ended when the context is left.
+    """
+    if num_workers <= 1:
+        _set_job(job)
+        try:
+            yield lambda tasks: map(_write_tiles, tasks)
+        finally:
+            _set_job(None)
+        return
+    context = mp.get_context("fork" if "fork" in mp.get_all_start_methods() else None)
+    with context.Pool(num_workers, initializer=_set_job, initargs=(job,)) as pool:  # leaving it ends the processes
+        yield lambda tasks: pool.imap(_write_tiles, tasks)
+
+
+def _cpu_count() -> int:
+    if hasattr(os, "sched_getaffinity"):  # not on macOS
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
+def _default_workers(n_tasks: int, worker_bytes: float) -> int:
+    """Worker processes for ``n_tasks`` tasks: the cores, limited by how many workers of ``worker_bytes`` fit in
+    ``_MEMORY_FRACTION`` of the available memory."""
+    workers = min(_cpu_count(), n_tasks)
+    try:
+        workers = min(workers, int(_MEMORY_FRACTION * available_memory_bytes() // worker_bytes))
+    except ValueError:  # the available memory is not known on this system
+        pass
+    return max(1, workers)
+
+
 def write_collection_to_deltacells(
     collection: Any,
     output: str,
@@ -146,6 +318,8 @@ def write_collection_to_deltacells(
     staging_dir: str | None = None,
     filesystem: Any = None,
     cell_ids: np.ndarray | None = None,
+    level: int = 9,
+    num_workers: int | None = None,
     **writer_kwargs: Any,
 ) -> str:
     """
@@ -162,6 +336,16 @@ def write_collection_to_deltacells(
     ``overwrite`` deletes only the files of a deltacells dataset that are at ``output`` (and raises if there is
     anything else). ``writer_kwargs`` are passed to :class:`deltacells.DatasetWriter`.
 
+    The tiles are read, compressed and written by ``num_workers`` processes, while this process only records them, in
+    order. A worker writes one tile at a time for a view of cells scattered over many shards, and all the tiles of a
+    shard (a file) that holds several. Compression takes most of the time at high zstd levels: ``level`` 9 makes files
+    about 7% larger than deltacells' default of 19, in a fifth of the time.
+
+    Args:
+        num_workers: Worker processes (default: the cores, limited so that the tiles being written fit in about 70% of
+            the available memory). With 1 (or 0), everything is done in this process.
+        level: The zstd level of the tiles.
+
     Returns:
         ``output``.
     """
@@ -172,51 +356,13 @@ def write_collection_to_deltacells(
         if cell_ids.shape != (n,):
             raise ValueError(f"cell_ids must have one entry per cell, shape ({n},), got {cell_ids.shape}.")
 
-    def convert(start: int, batch: Any) -> tuple[sp.csr_matrix, pd.DataFrame]:
-        x = sp.csr_matrix(batch.X)
-        if x.nnz and (x.data.min() < 0 or x.data.max() > _MAX_COUNT or np.any(x.data != np.round(x.data))):
-            raise ValueError(
-                f"The cells {start} to {start + x.shape[0]} do not hold integer counts from 0 to "
-                f"{_MAX_COUNT}, which deltacells requires."
-            )
-        obs = _obs_frame(batch)
-        obs["obs_names"] = np.asarray(obs.index, dtype=str)
-        if cell_ids is not None:
-            obs[CELL_ID_COLUMN] = cell_ids[start : start + x.shape[0]]
-        return x, obs.reset_index(drop=True)
-
     # The cells are read one shard at a time (a file, or a tile of the dataset that a view is taken from: for a view
     # of scattered cells a read of ``tile_size`` cells in a row would touch nearly every shard), and put together into
     # the tiles that are written
     blocks = shard_blocks(collection, tile_size)
-
-    def tiles() -> Iterator[tuple[sp.csr_matrix, pd.DataFrame]]:
-        pending_x: list[sp.csr_matrix] = []
-        pending_obs: list[pd.DataFrame] = []
-        n_pending = 0
-        for start, stop, batch in read_blocks(collection, blocks, progress=False):
-            x, obs = convert(start, batch)
-            pending_x.append(x)
-            pending_obs.append(obs)
-            n_pending += x.shape[0]
-            last = stop == n
-            if n_pending < tile_size and not last:
-                continue
-            all_x = sp.vstack(pending_x, format="csr") if len(pending_x) > 1 else pending_x[0]
-            all_obs = pd.concat(pending_obs, ignore_index=True) if len(pending_obs) > 1 else pending_obs[0]
-            lower = 0
-            while len(all_obs) - lower >= tile_size:
-                yield all_x[lower : lower + tile_size], all_obs.iloc[lower : lower + tile_size].reset_index(drop=True)
-                lower += tile_size
-            if last:
-                if lower < len(all_obs):
-                    yield all_x[lower:], all_obs.iloc[lower:].reset_index(drop=True)
-                return
-            pending_x, pending_obs = [all_x[lower:]], [all_obs.iloc[lower:]]
-            n_pending = len(all_obs) - lower
-
-    _, first_obs = convert(blocks[0][0], collection.read(np.arange(*blocks[0])))
+    first_x, first_obs = _cells_to_write(collection.read(np.arange(*blocks[0])), blocks[0][0], cell_ids)
     schema = ObsSchema.infer([first_obs])
+    nnz, n_read = first_x.nnz, first_x.shape[0]
     gene_order = None
     if sort_genes:
         # the total counts of the genes in about ``sort_genes_max_tiles`` tiles of cells, from shards spread over them
@@ -225,11 +371,18 @@ def write_collection_to_deltacells(
             len(blocks), int(np.ceil(sort_genes_max_tiles * tile_size / mean_block)), max(sort_genes_max_tiles, 32)
         )
         totals = np.zeros(collection.n_vars)
-        for i in np.unique(np.linspace(0, len(blocks) - 1, n_picks).round().astype(np.int64)):
+        picks = np.unique(np.linspace(0, len(blocks) - 1, n_picks).round().astype(np.int64))
+        for i in tqdm(picks, desc="Sorting genes by total counts", unit="block"):
             start, stop = blocks[i]
-            totals += np.asarray(convert(start, collection.read(np.arange(start, stop)))[0].sum(axis=0)).ravel()
+            x = _cells_to_write(collection.read(np.arange(start, stop)), start, cell_ids)[0]
+            totals += np.asarray(x.sum(axis=0)).ravel()
+            nnz, n_read = nnz + x.nnz, n_read + x.shape[0]
         gene_order = np.argsort(-totals, kind="stable")
 
+    tasks = _tasks(collection.limits, n, tile_size)
+    if num_workers is None:
+        tile_nnz = nnz / n_read * min(tile_size, n)
+        num_workers = _default_workers(len(tasks), _WORKER_BASE_BYTES + BYTES_PER_NNZ * tile_nnz)
     # refuses (FileExistsError) to write into an output that has something in it unless `overwrite`, and deletes only
     # the files of a deltacells dataset, so that a failure before this leaves what was there alone
     with DatasetWriter(
@@ -243,8 +396,25 @@ def write_collection_to_deltacells(
         overwrite=overwrite,
         scratch_dir=staging_dir,
         filesystem=filesystem,
+        level=level,
         **writer_kwargs,
     ) as writer:  # on an error this leaves nothing at a local output (and no manifest at a remote one)
-        for x, obs in tqdm(tiles(), total=n_tiles, desc="Writing tiles", unit="tile"):
-            writer.add_tile(x, obs)
+        job = _WriteJob(
+            collection=collection,
+            blocks=np.asarray(blocks, dtype=np.int64),
+            tile_size=tile_size,
+            cell_ids=cell_ids,
+            schema=schema,
+            root=writer.root,
+            gene_order=writer.gene_order,
+            n_chunks=writer.n_chunks,
+            level=writer.level,
+            threads=writer.threads or max(1, _cpu_count() // max(1, num_workers)),
+        )
+        # the workers are stopped (leaving `_tile_writers`) before the writer is closed, or aborted on an error
+        with tqdm(total=n_tiles, desc="Writing tiles", unit="tile") as bar, _tile_writers(job, num_workers) as write:
+            for (first, _), written in zip(tasks, write(tasks)):
+                for i, (n_cells, n_nonzero, n_bytes, obs_table) in enumerate(written):
+                    writer.commit_tile(first + i, n_cells, n_nonzero, n_bytes, obs=obs_table)
+                bar.update(len(written))
     return output

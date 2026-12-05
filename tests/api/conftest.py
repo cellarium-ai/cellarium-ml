@@ -38,13 +38,14 @@ def fake_gcs():
 
 
 @pytest.fixture
-def fits(monkeypatch) -> list[dict]:
-    """The configs (the recipes) of the statistics models that `fit_or_reuse` has fit so far, one per fit."""
+def fits(monkeypatch) -> list[list]:
+    """The recipes of the statistics models that `fit_or_reuse` has fit so far: a list per pass over the data."""
     fitted = []
     fit_and_register = _data_transforms.fit_and_register
 
     def spy(cdata, trainer, module, key, config=None, **kwargs):
-        fitted.append(config)
+        assert config is not None
+        fitted.append(list(config["recipes"]) if "recipes" in config else [config["recipe"]])
         return fit_and_register(cdata, trainer, module, key, config=config, **kwargs)
 
     monkeypatch.setattr(_data_transforms, "fit_and_register", spy)

@@ -9,7 +9,13 @@ import scipy.sparse
 import torch
 from torch import nn
 
-from cellarium.ml.utilities.data import sparse_tensor_to_scipy_csr, to_torch_sparse_coo, to_torch_sparse_csr
+from cellarium.ml.utilities.data import (
+    sparse_rows_cols_values,
+    sparse_tensor_to_scipy_csr,
+    sparse_with_values,
+    to_torch_sparse_coo,
+    to_torch_sparse_csr,
+)
 from cellarium.ml.utilities.testing import (
     assert_nonnegative,
     assert_positive,
@@ -59,13 +65,14 @@ class NormalizeTotal(nn.Module):
             :class:`torch.sparse_coo_tensor` (the layouts a dataloader produces, see
             :func:`~cellarium.ml.utilities.data.to_torch_sparse_csr`), so that this transform can be the first
             ``cpu_transform`` (before a :class:`~cellarium.ml.transforms.Filter`), the normalization is done with
-            scipy (torch cannot reduce or broadcast over a sparse CSR tensor) and the result is returned in the
-            same torch sparse layout it arrived in (CSR stays CSR, COO stays COO; scipy input becomes CSR). The
-            input is not modified.
+            scipy (which is faster on the cpu than torch, and shares the arrays of the torch tensor rather than
+            copying them) and the result is returned in the same torch sparse layout it arrived in (CSR stays CSR,
+            COO stays COO; scipy input becomes CSR). A sparse CSR or COO tensor on an accelerator is normalized
+            there, on its stored values, and stays in its layout. The input is not modified.
 
         Args:
             x_ng:
-                Gene counts. A dense :class:`torch.Tensor`, a scipy sparse matrix, or a CPU sparse CSR or COO
+                Gene counts. A dense :class:`torch.Tensor`, a scipy sparse matrix, or a sparse CSR or COO
                 :class:`torch.Tensor`.
             total_mrna_umis_n:
                 Total mRNA UMI counts per cell. If ``None``, it is computed from ``x_ng``.
@@ -81,6 +88,8 @@ class NormalizeTotal(nn.Module):
             )
 
         if isinstance(x_ng, torch.Tensor) and x_ng.layout in (torch.sparse_csr, torch.sparse_coo):
+            if x_ng.device.type != "cpu":
+                return self._forward_torch_sparse(x_ng, total_mrna_umis_n)
             to_torch_sparse_fn = to_torch_sparse_csr if x_ng.layout == torch.sparse_csr else to_torch_sparse_coo
             return self._forward_sparse(
                 sparse_tensor_to_scipy_csr(x_ng), total_mrna_umis_n, to_torch_sparse_fn=to_torch_sparse_fn
@@ -107,6 +116,20 @@ class NormalizeTotal(nn.Module):
         normalized_data = self.target_count * data / np.repeat(denominator_n, np.diff(x_ng.indptr))
         normalized = scipy.sparse.csr_matrix((normalized_data, x_ng.indices, x_ng.indptr), shape=x_ng.shape)
         return {"x_ng": to_torch_sparse_fn(normalized)}
+
+    def _forward_torch_sparse(
+        self, x_ng: torch.Tensor, total_mrna_umis_n: torch.Tensor | None
+    ) -> dict[str, torch.Tensor]:
+        """
+        Sparse-tensor path for :meth:`forward` on an accelerator, with the same arithmetic as the dense path: the
+        stored values are normalized, the zeros stay zero.
+        """
+        row, _, values = sparse_rows_cols_values(x_ng)
+        if total_mrna_umis_n is None:
+            total_mrna_umis_n = torch.zeros(x_ng.shape[0], dtype=values.dtype, device=values.device)
+            total_mrna_umis_n.index_add_(0, row, values)
+        normalized = self.target_count * values / (total_mrna_umis_n.float() + self.eps)[row]
+        return {"x_ng": sparse_with_values(x_ng, normalized)}
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}(target_count={self.target_count}, eps={self.eps})"
