@@ -1144,6 +1144,14 @@ def test_solve_nnls_fista_checks_its_tolerance_every_check_every_iterations():
     assert not torch.equal(capped, nmf_module.solve_nnls_fista(A, B, max_iter=50, rtol=0.0))
 
 
+def test_solve_nnls_fista_solves_each_column_as_if_alone():
+    # the columns converge at different checks: each is returned as it is at its own, whatever the others in the batch
+    A, B = _nnls_problem()
+    together = nmf_module.solve_nnls_fista(A, B, rtol=1e-6)
+    alone = torch.cat([nmf_module.solve_nnls_fista(A, B[:, [j]], rtol=1e-6) for j in range(B.shape[1])], dim=1)
+    torch.testing.assert_close(together, alone, rtol=1e-12, atol=1e-12)
+
+
 def test_solve_nnls_fista_solves_a_batch_of_problems_independently():
     problems = [_nnls_problem(seed=seed) for seed in range(3)]
     A_rmn = torch.stack([A for A, _ in problems])

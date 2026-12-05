@@ -206,11 +206,14 @@ def solve_nnls_fista(
     FISTA (Beck & Teboulle) for the non-negative least squares problem :math:`\\min_{x \\geq 0} \\|Ax - B\\|_F^2`, which
     is a separate problem for each column of ``B`` (for loadings: each cell).
 
-    It stops when an iteration changes every column of ``x`` by less than ``rtol`` of that column's norm (so the
-    criterion does not depend on the scale of the data, and a column that converges slowly is not hidden by the
-    others), or after ``max_iter`` iterations. The criterion is checked every ``check_every`` iterations only: checking
-    it makes the host wait for the device, which costs much more than an iteration, so checking every iteration makes
-    the solve several times slower on a GPU.
+    A column of ``x`` has converged when an iteration changes it by less than ``rtol`` of its norm (so the criterion
+    does not depend on the scale of the data, and a column that converges slowly is not hidden by the others), and its
+    result is its value at the first check at which it has; a column that has not converged after ``max_iter``
+    iterations is returned as it is then. The solve stops when every column has converged. So the result of a column
+    does not depend on the other columns that are solved with it (for loadings: the other cells of the batch), as it
+    would if every column were returned as it is when the last one converges. The criterion is checked every
+    ``check_every`` iterations only: checking it makes the host wait for the device, which costs much more than an
+    iteration, so checking every iteration makes the solve several times slower on a GPU.
 
     Args:
         A: Coefficient matrix of shape (..., m, n)
@@ -247,6 +250,9 @@ def solve_nnls_fista(
     x = torch.zeros(*batch_dims, n, k, device=A.device, dtype=A.dtype)
     y = x
     t = 1.0  # the momentum is the same for every problem of the batch: a number, not a tensor on the device
+    # the columns that have converged, and their values at the first check at which they had
+    converged = torch.zeros(*batch_dims, 1, k, device=A.device, dtype=torch.bool)
+    result = x
 
     for i in range(1, max_iter + 1):
         # gradient step from y, projected onto x >= 0
@@ -258,10 +264,13 @@ def solve_nnls_fista(
 
         if i % check_every == 0:
             # columns that are 0 have converged when they stay 0
-            if (torch.linalg.norm(x - x_old, dim=-2) <= rtol * torch.linalg.norm(x, dim=-2)).all():
-                break
+            change = torch.linalg.norm(x - x_old, dim=-2, keepdim=True)
+            result = torch.where(converged, result, x)  # the columns that converge now keep this value
+            converged = converged | (change <= rtol * torch.linalg.norm(x, dim=-2, keepdim=True))
+            if converged.all():
+                return result
 
-    return x
+    return torch.where(converged, result, x)
 
 
 @torch.compile()

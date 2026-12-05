@@ -53,6 +53,7 @@ def train(cdata: CellariumData, k_values=K_VALUES, n_replicates=N_REPLICATES, **
 def trained(tmp_path_factory) -> tuple[CellariumData, NMFOutput]:
     cdata = make_cdata(tmp_path_factory.mktemp("cnmf"))
     cdata.hvg = hvg_names(cdata)
+    torch.manual_seed(0)  # the initialization of the factors: the same model in every run of the tests
     return cdata, train(cdata)
 
 
