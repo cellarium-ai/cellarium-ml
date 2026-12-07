@@ -4,7 +4,7 @@
 import math
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
 import lightning.pytorch as pl
@@ -778,8 +778,8 @@ class NonNegativeMatrixFactorization(ABC, CellariumModel):
         self,
         x_ng: torch.Tensor,
         var_names_g: np.ndarray,
-        consensus_factors: dict[int, dict[str, torch.Tensor | float]],
-        k: int,
+        consensus_factors: Mapping[Any, Mapping[str, Any]],
+        k: int | str,
         normalize: bool = False,
         obs_names_n: np.ndarray | None = None,
     ) -> torch.Tensor:
@@ -790,8 +790,9 @@ class NonNegativeMatrixFactorization(ABC, CellariumModel):
         Args:
             x_ng: Gene counts matrix.
             var_names_g: The list of the variable names in the input data.
-            consensus_factors: The consensus factors for each k value are in ``consensus_factors[k]["consensus_D_kg"]``.
-            k: Number of factors.
+            consensus_factors: The consensus factors of each key (a value of k, or the name of a pooled consensus) are
+                in ``consensus_factors[key]["consensus_D_kg"]``.
+            k: The key of the consensus factors to use (a value of k, or the name of a pooled consensus).
             normalize: Whether to normalize the loadings of each cell to sum to 1.
             obs_names_n: Cell names (not used).
 
@@ -823,19 +824,19 @@ class NonNegativeMatrixFactorization(ABC, CellariumModel):
         self,
         x_ng: torch.Tensor,
         var_names_g: np.ndarray,
-        consensus_factors: dict[int, dict[str, torch.Tensor | float]],
-    ) -> dict[int, float]:
+        consensus_factors: Mapping[Any, Mapping[str, Any]],
+    ) -> dict[Any, float]:
         """
-        Compute the reconstruction error for each k value in ``consensus_factors``, using the consensus factors
-        ``consensus_factors[k]["consensus_D_kg"]``.
+        Compute the reconstruction error for each key (a value of k, or the name of a pooled consensus) in
+        ``consensus_factors``, using the consensus factors ``consensus_factors[key]["consensus_D_kg"]``.
 
         Args:
             x_ng: Gene counts matrix.
             var_names_g: The list of the variable names in the input data.
-            consensus_factors: The consensus factors for each k value.
+            consensus_factors: The consensus factors of each key.
 
         Returns:
-            A dictionary mapping each k value to its reconstruction error.
+            A dictionary mapping each key to its reconstruction error.
         """
         assert_arrays_equal("var_names_g", var_names_g, "self.var_names_g", self.var_names_g)
 

@@ -290,7 +290,7 @@ def test_reconstruction_error_of_the_k_that_have_a_consensus(output):
     rec_error = output.calculate_reconstruction_error(accelerator="cpu")
     assert list(rec_error) == [2]
     assert np.isfinite(rec_error[2]) and rec_error[2] > 0
-    assert output.reconstruction_error is rec_error
+    assert output.reconstruction_error == rec_error
 
     # the same as in one batch
     batch = one_batch(output)
@@ -311,7 +311,7 @@ def test_reconstruction_error_from_a_fraction_of_the_cells_scales_the_error_of_a
 
     estimate = output.calculate_reconstruction_error(accelerator="cpu", reconstruction_estimation_cell_fraction=0.5)
     assert estimate == pytest.approx({k: scale * error for k, error in of_the_sample.items()})
-    assert output.reconstruction_error is estimate
+    assert output.reconstruction_error == estimate
 
 
 def test_a_shard_sample_is_of_whole_shards_and_the_same_on_every_call(tmp_path):
@@ -359,7 +359,7 @@ def test_loadings_are_stored_in_obsm_in_the_order_of_the_cells(output, cdata):
     output.compute_consensus_factors(k_values=2, density_threshold=1.0)
     assert output.compute_loadings(2, accelerator="cpu") is None
 
-    stored = cdata.obsm["X_cnmf_k2"]
+    stored = cdata.obsm["X_cnmf_2"]
     assert stored.shape == (cdata.n_obs, 2) and stored.dtype == np.float32
     assert (stored >= 0).all()
     assert np.allclose(stored.sum(axis=1), 1.0, atol=1e-4) or (stored.sum(axis=1) == 0).any()  # normalized
@@ -386,7 +386,7 @@ def test_loadings_always_go_to_a_read_only_file(output, cdata):
     output.compute_consensus_factors(k_values=2, density_threshold=1.0)
     output.compute_loadings(2, accelerator="cpu")
 
-    loadings = cdata.obsm["X_cnmf_k2"]
+    loadings = cdata.obsm["X_cnmf_2"]
     assert isinstance(loadings, np.memmap) and not loadings.flags.writeable
     assert loadings.shape == (cdata.n_obs, 2)
 
@@ -400,8 +400,8 @@ def test_loadings_of_a_view_are_stored_in_the_view(output, cdata):
 
     assert "again" not in cdata.obsm
     assert view.obsm["again"].shape == (5, 2)
-    assert np.allclose(view.obsm["again"], cdata.obsm["X_cnmf_k2"][positions], atol=2e-3)
-    assert np.array_equal(view.obsm["X_cnmf_k2"], cdata.obsm["X_cnmf_k2"][positions])  # copied with the view
+    assert np.allclose(view.obsm["again"], cdata.obsm["X_cnmf_2"][positions], atol=2e-3)
+    assert np.array_equal(view.obsm["X_cnmf_2"], cdata.obsm["X_cnmf_2"][positions])  # copied with the view
 
 
 def test_an_interrupted_pass_stores_nothing(output, cdata, monkeypatch):
@@ -418,7 +418,7 @@ def test_an_interrupted_pass_stores_nothing(output, cdata, monkeypatch):
     monkeypatch.setattr(output.model, "infer_loadings", interrupt_after_one_batch)
     with pytest.raises(KeyboardInterrupt):
         output.compute_loadings(2, accelerator="cpu", batch_size=cdata.n_obs // 2)  # in more than one batch
-    assert "X_cnmf_k2" not in cdata.obsm
+    assert "X_cnmf_2" not in cdata.obsm
 
 
 def test_loadings_need_the_consensus_of_k(output):
@@ -601,7 +601,162 @@ def test_clustermap_does_not_hold_the_distance_matrix(output):
     )
 
 
+# ---- pooled consensus ----
+
+
+def pool(output: NMFOutput, **kwargs) -> str:
+    """The per-k consensus of every k, and a pooled consensus of them that keeps every cluster of a cut into two."""
+    output.compute_consensus_factors(density_threshold=1.0)
+    kwargs = {"n_programs": 2, "min_persistence": 0.0, "min_support": 0.0} | kwargs
+    return output.compute_pooled_consensus(**kwargs)
+
+
+def test_the_per_k_consensus_has_per_program_statistics(output):
+    output.compute_consensus_factors(k_values=2, density_threshold=1.0)
+    output.maximal_stability_k_selection(
+        density_threshold_limits=(0.05, 0.9), local_neighborhood_size=0.5, accelerator="cpu"
+    )
+    for k, result in output.consensus.items():
+        assert result["program_silhouette_k"].shape == (k,)
+        assert result["n_replicates"] == N_REPLICATES
+        assert (result["program_n_runs_k"] <= N_REPLICATES).all()
+
+
+def test_a_pooled_consensus_is_stored_under_its_name(output):
+    name = pool(output)
+    assert name == "pooled_k2-3"
+    result = output.pooled_consensus[name]
+    n_programs = len(result["programs"])
+    assert result["consensus_D_kg"].shape == (n_programs, N_HVG)
+    assert len(result["members"]) == 2 + 3
+    assert result["k_values"] == K_VALUES
+    assert sorted(output.consensus) == K_VALUES  # the per-k consensus is apart
+    assert f"pooled consensus=['{name}']" in repr(output)
+
+    assert pool(output, name="mine", representative="medoid", metric="hellinger") == "mine"
+    assert sorted(output.pooled_consensus) == ["mine", name]
+
+
+def test_a_pooled_consensus_needs_the_per_k_consensus(output):
+    with pytest.raises(RuntimeError, match="compute_pooled_consensus"):
+        output.pooled_consensus
+    output.compute_consensus_factors(k_values=2, density_threshold=1.0)
+    with pytest.raises(ValueError, match=r"No consensus for k=\[3\]"):
+        output.compute_pooled_consensus(n_programs=2)
+    output.compute_pooled_consensus(k_values=[2], n_programs=2, min_persistence=0.0, min_support=0.0)
+
+
+def test_the_loadings_and_the_refit_of_a_pooled_consensus(output, cdata):
+    name = pool(output)
+    n_programs = len(output.pooled_consensus[name]["programs"])
+
+    output.compute_loadings(name, accelerator="cpu")
+    stored = cdata.obsm[f"X_cnmf_{name}"]
+    assert stored.shape == (cdata.n_obs, n_programs)
+    batch = one_batch(output)
+    expected = output.model.infer_loadings(
+        batch["x_ng"], batch["var_names_g"], output.pooled_consensus, k=name, normalize=True
+    ).numpy()
+    assert np.allclose(stored, expected, atol=2e-3)
+
+    mean_g, std_g, var_names_g = _all_gene_tpm_stats(cdata)
+    refit = output.refit_consensus_factors_zscored_tpm_all_genes(
+        name, mean_g=mean_g, std_g=std_g, var_names_g=var_names_g, accelerator="cpu"
+    )
+    assert refit["factors_kg"].shape == (n_programs, N_GENES)
+
+    with pytest.raises(KeyError, match="No pooled consensus named 'other'"):
+        output.compute_loadings("other", accelerator="cpu")
+
+
+def test_the_reconstruction_error_of_a_pooled_consensus(output):
+    name = pool(output)
+    rec_error = output.calculate_reconstruction_error(accelerator="cpu")
+    assert sorted(rec_error, key=str) == [2, 3, name]
+    assert output.reconstruction_error == {k: rec_error[k] for k in K_VALUES}
+    assert output.pooled_reconstruction_error == {name: rec_error[name]}
+    batch = one_batch(output)
+    expected = output.model.reconstruction_error(batch["x_ng"], batch["var_names_g"], output.pooled_consensus)
+    assert rec_error[name] == pytest.approx(expected[name], rel=1e-3)
+
+    output.k_selection_plot()  # with the pooled consensus as a star
+    assert len(plt.get_fignums()) == 1
+
+    # a new pooled consensus forgets the pooled errors only, and a new per-k consensus the per-k errors only
+    output.compute_pooled_consensus(n_programs=2, min_persistence=0.0, min_support=0.0, name="other")
+    with pytest.raises(RuntimeError):
+        output.pooled_reconstruction_error
+    assert output.reconstruction_error
+    output.calculate_reconstruction_error(accelerator="cpu")
+    output.compute_consensus_factors(k_values=2, density_threshold=0.9)
+    assert sorted(output.pooled_reconstruction_error) == sorted([name, "other"])
+    with pytest.raises(RuntimeError):
+        output.reconstruction_error
+
+
+def test_the_reconstruction_error_of_only_a_pooled_consensus(output):
+    name = pool(output)
+    output._consensus.clear()
+    assert list(output.calculate_reconstruction_error(accelerator="cpu")) == [name]
+
+
+def test_a_pooled_consensus_warns_once_its_per_k_consensus_changes(output, cdata):
+    name = pool(output)
+    output.compute_consensus_factors(k_values=3, density_threshold=0.9)
+    with pytest.warns(UserWarning, match=r"per-k consensus of k=\[3\] has changed"):
+        output.compute_loadings(name, accelerator="cpu")
+
+
+def test_the_pooled_plots(output):
+    pytest.importorskip("seaborn")
+    output.compute_consensus_factors(density_threshold=1.0)
+    output.plot_pooled_clustermap()
+    assert len(plt.get_fignums()) == 2  # the clustermap and the counts of clusters by cutoff
+    output.plot_pooled_clustermap(n_programs=2, min_persistence=0.0, min_support=0.0, metric="hellinger")
+    assert len(plt.get_fignums()) == 5  # and the occupancy
+    with pytest.raises(RuntimeError):
+        output.pooled_consensus  # the plots store nothing
+    with pytest.raises(ValueError, match="at most one of cutoff and n_programs"):
+        output.plot_pooled_clustermap(cutoff=0.5, n_programs=2)
+
+
 # ---- save and load ----
+
+
+def test_save_and_load_round_trip_a_pooled_consensus(output, cdata, tmp_path):
+    name = pool(output)
+    output.calculate_reconstruction_error(accelerator="cpu")
+    path = str(tmp_path / "output.pt")
+    output.save(path)
+
+    loaded = NMFOutput.load(path, cdata)
+
+    assert torch.equal(loaded.pooled_consensus[name]["consensus_D_kg"], output.pooled_consensus[name]["consensus_D_kg"])
+    assert loaded.pooled_consensus[name]["programs"].equals(output.pooled_consensus[name]["programs"])
+    assert loaded.pooled_reconstruction_error == output.pooled_reconstruction_error
+
+
+def test_load_recomputes_the_per_program_statistics_of_an_older_save(output, cdata, tmp_path):
+    output.compute_consensus_factors(density_threshold=1.0)
+    path = str(tmp_path / "output.pt")
+    output.save(path)
+    state = torch.load(path, weights_only=False)
+    state["format_version"] = 1
+    for result in state["consensus"].values():
+        for key in ("n_replicates", "program_silhouette_k", "program_n_members_k", "program_n_runs_k"):
+            del result[key]
+    del state["pooled"], state["pooled_rec_error"]
+    torch.save(state, path)
+
+    loaded = NMFOutput.load(path, cdata)
+
+    for k in K_VALUES:
+        for key, value in output.consensus[k].items():
+            if isinstance(value, torch.Tensor):
+                torch.testing.assert_close(loaded.consensus[k][key], value, rtol=0, atol=0, equal_nan=True)
+            else:
+                assert loaded.consensus[k][key] == value
+    assert loaded._pooled == {} and loaded._pooled_rec_error is None
 
 
 def test_save_and_load_round_trip(output, cdata, tmp_path):

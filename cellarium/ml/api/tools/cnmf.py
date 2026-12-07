@@ -11,6 +11,7 @@ import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
 import torch
+from scipy.spatial.distance import squareform
 from tqdm.auto import tqdm
 
 from cellarium.ml import CellariumModule
@@ -36,7 +37,8 @@ from cellarium.ml.models.ols import StreamingOrdinaryLeastSquares, _solve_dtype
 from cellarium.ml.transforms import Densify, DivideByScale, Filter, NormalizeTotal
 from cellarium.ml.utilities.data import sparse_rows_cols_values
 
-_FORMAT_VERSION = 1
+_FORMAT_VERSION = 2  # 2 added the pooled consensus
+_READABLE_FORMAT_VERSIONS = (1, 2)
 _KOTLIAR_DENSITY_THRESHOLD = 0.5
 _KOTLIAR_LOCAL_NEIGHBORHOOD_SIZE = 0.3
 _TPM_TARGET_COUNT = 1_000_000
@@ -238,6 +240,10 @@ class NMFOutput:
     (:meth:`refit_consensus_factors_zscored_tpm_all_genes`). It holds the consensus that has been computed, so
     that these steps can build on each other.
 
+    Instead of choosing a single k, the consensus programs of several k can be pooled and clustered, keeping the
+    programs that persist across k (:meth:`plot_pooled_clustermap`, then :meth:`compute_pooled_consensus`). A pooled
+    consensus has a name, which the methods that take a k also take in its place.
+
     It is returned by :func:`~cellarium.ml.api.tools.cnmf`. Models that were trained from the command line, perhaps in
     chunks, are combined with :meth:`from_checkpoints`, and :meth:`save` and :meth:`load` store and restore an
     :class:`NMFOutput` (without its data).
@@ -271,6 +277,8 @@ class NMFOutput:
         self.cdata = cdata
         self._consensus: dict[int, dict[str, Any]] = {}
         self._rec_error: dict[int, float] | None = None
+        self._pooled: dict[str, dict[str, Any]] = {}
+        self._pooled_rec_error: dict[str, float] | None = None
 
     # ---- construction ----
 
@@ -377,12 +385,25 @@ class NMFOutput:
     def consensus(self) -> dict[int, dict[str, Any]]:
         """
         The consensus of each k that :meth:`compute_consensus_factors` has computed, keyed by k. Each is a dictionary
-        with the L1-normalized factors ``"consensus_D_kg"``, the ``"stability"`` (silhouette score) and the parameters
-        that produced it.
+        with the L1-normalized factors ``"consensus_D_kg"``, the ``"stability"`` (silhouette score), the statistics of
+        each program (its silhouette, and the number of replicate runs that found it) and the parameters that produced
+        it.
         """
         if len(self._consensus) > 0:
             return self._consensus
         raise RuntimeError("Compute a consensus using compute_consensus_factors() -- entails hyperparameter choices")
+
+    @property
+    def pooled_consensus(self) -> dict[str, dict[str, Any]]:
+        """
+        The pooled consensus that :meth:`compute_pooled_consensus` has computed, keyed by name. Each is a dictionary
+        with the L1-normalized programs ``"consensus_D_kg"``, the tables ``"programs"`` (a row per program) and
+        ``"members"`` (a row per consensus program pooled), and the parameters that produced it (see
+        :meth:`compute_pooled_consensus`).
+        """
+        if len(self._pooled) > 0:
+            return self._pooled
+        raise RuntimeError("Compute a pooled consensus using compute_pooled_consensus()")
 
     @property
     def reconstruction_error(self) -> dict[int, float]:
@@ -394,11 +415,21 @@ class NMFOutput:
             return self._rec_error
         raise RuntimeError("Compute reconstruction error using calculate_reconstruction_error()")
 
+    @property
+    def pooled_reconstruction_error(self) -> dict[str, float]:
+        """
+        The reconstruction error (summed over the cells) of each pooled consensus, keyed by name, from
+        :meth:`calculate_reconstruction_error`.
+        """
+        if self._pooled_rec_error is not None:
+            return self._pooled_rec_error
+        raise RuntimeError("Compute reconstruction error using calculate_reconstruction_error()")
+
     def __repr__(self) -> str:
         r = self.model.factors_dict[self.k_values[0]].shape[0]
         return (
             f"NMFOutput(k_values={self.k_values}, n_replicates={r}, n_obs={self.cdata.n_obs}, "
-            f"consensus for k={sorted(self._consensus)}, "
+            f"consensus for k={sorted(self._consensus)}, pooled consensus={sorted(self._pooled)}, "
             f"reconstruction error {'computed' if self._rec_error is not None else 'not computed'})"
         )
 
@@ -412,6 +443,36 @@ class NMFOutput:
     def _require_consensus(self, k: int) -> None:
         if k not in self.consensus:
             raise KeyError(f"Missing consensus_factors key k={k}. Choose from {list(self.consensus.keys())}")
+
+    def _consensus_of(self, key: int | str) -> dict[str, Any]:
+        """
+        The consensus of ``key``: of a value of k, or the pooled consensus of that name, which comes with a warning if
+        the per-k consensus it pooled have been recomputed since.
+        """
+        if not isinstance(key, str):
+            self._require_consensus(key)
+            return self._consensus[key]
+        if key not in self._pooled:
+            raise KeyError(f"No pooled consensus named {key!r}. Choose from {sorted(self._pooled)}")
+        entry = self._pooled[key]
+        changed = [
+            k
+            for k in entry["k_values"]
+            if k not in self._consensus
+            or self._consensus[k]["density_threshold"] != entry["per_k_density_threshold"][k]
+            or self._consensus[k]["local_neighborhood_size"] != entry["per_k_local_neighborhood_size"][k]
+        ]
+        if changed:
+            warnings.warn(
+                f"The per-k consensus of k={changed} has changed (or is gone) since the pooled consensus {key!r} was "
+                "computed from it: the pooled programs are as they were then. Recompute it to pool the current ones.",
+                stacklevel=3,
+            )
+        return entry
+
+    @staticmethod
+    def _label(key: int | str) -> str:
+        return f"{key!r}" if isinstance(key, str) else f"k={key}"
 
     # ---- consensus ----
 
@@ -505,6 +566,156 @@ class NMFOutput:
                 mean_neighbor_distance_m, result["n_neighbors"], k_val, density_threshold=result["density_threshold"]
             )
 
+    # ---- pooled consensus across k ----
+
+    def _pooled_programs(self, k_values: Sequence[int] | None, metric: cc.PooledMetric) -> cc.PooledPrograms:
+        """The consensus programs of ``k_values`` (by default all k), pooled and clustered."""
+        ks = self._k_list(k_values)
+        missing = [k for k in ks if k not in self._consensus]
+        if missing:
+            raise ValueError(
+                f"No consensus for k={missing}: compute it first (compute_consensus_factors() or "
+                "maximal_stability_k_selection()), as its density threshold is a choice."
+            )
+        return cc.pool_programs({k: self._consensus[k] for k in ks}, metric)
+
+    def plot_pooled_clustermap(
+        self,
+        k_values: Sequence[int] | None = None,
+        cutoff: float | None = None,
+        n_programs: int | None = None,
+        min_persistence: float = 0.2,
+        min_support: float = 0.5,
+        metric: cc.PooledMetric = "cosine",
+    ) -> None:
+        """
+        Plot the consensus programs of several k pooled together, for choosing the cut of
+        :meth:`compute_pooled_consensus` (this stores nothing). The consensus of each k must have been computed: its
+        programs are pooled as they are, with the density threshold that was chosen for that k.
+
+        The plots are
+
+        - a clustermap of the distances between the pooled programs, ordered by their complete-linkage dendrogram, with
+          a color bar of the k of each program (and, with a cut, one of the pooled program that each goes to, in gray
+          if its cluster is not kept).
+        - the number of clusters whose persistence is at least each of several levels, as a function of the cutoff: a
+          plateau marks a cutoff at which the persistent clusters are robust.
+        - with a cut, the occupancy of each kept cluster across k: whether it has a member at each k, with enough
+          support, or more than one (a split).
+
+        The persistence of a cluster is the fraction of the values of k at which it has a member whose support (the
+        fraction of the replicate runs of its k that found it) is at least ``min_support``.
+
+        Args:
+            k_values: The values of k to pool, by default all of them.
+            cutoff: Optionally, a distance at which to cut the dendrogram: every two programs of a cluster are then at
+                most ``cutoff`` apart. Not with ``n_programs``.
+            n_programs: Optionally, the number of clusters to cut the dendrogram into (before the persistence filter).
+                Not with ``cutoff``.
+            min_persistence: The least persistence of a kept cluster.
+            min_support: The least support of a program that counts toward persistence.
+            metric: The distance between programs, ``"cosine"`` (as in the per-k consensus) or ``"hellinger"`` (see
+                :meth:`compute_pooled_consensus`).
+        """
+        if cutoff is not None and n_programs is not None:
+            raise ValueError("Give at most one of cutoff and n_programs.")
+        pooled = self._pooled_programs(k_values, metric)
+        if pooled.n_programs > 3000:
+            warnings.warn(
+                f"The clustermap of {pooled.n_programs} programs is slow to draw: pool fewer k to speed it up.",
+                stacklevel=2,
+            )
+        result: dict[str, Any] | None = None
+        line: float | None = None  # the cut, as a distance
+        if cutoff is not None or n_programs is not None:
+            result = cc.pooled_consensus(pooled, cutoff, n_programs, min_persistence, min_support)
+            line = result["effective_cutoff"] if cutoff is None else cutoff
+        plots.plot_pooled_clustermap(
+            squareform(pooled.distances),
+            pooled.linkage,
+            pooled.source_k_p,
+            metric,
+            program_p=None if result is None else result["members"]["program"].to_numpy(),
+            cutoff=line,
+        )
+        levels = sorted({*cc.DEFAULT_PERSISTENCE_LEVELS, min_persistence} - {0.0})
+        cutoffs, counts = cc.cluster_counts_by_cutoff(pooled, levels, min_support)
+        plots.plot_pooled_cluster_counts(cutoffs, counts, levels, metric, cutoff=line)
+        if result is not None:
+            labels_p = result["members"]["cluster"].to_numpy()
+            programs = result["programs"]
+            category_ck = cc.occupancy(pooled, labels_p, programs["cluster"].tolist(), min_support)
+            plots.plot_pooled_occupancy(category_ck, pooled.k_values, programs["persistence"].to_numpy(), min_support)
+
+    def compute_pooled_consensus(
+        self,
+        k_values: Sequence[int] | None = None,
+        cutoff: float | None = None,
+        n_programs: int | None = None,
+        min_persistence: float = 0.2,
+        min_support: float = 0.5,
+        representative: cc.Representative = "most_stable",
+        metric: cc.PooledMetric = "cosine",
+        name: str | None = None,
+    ) -> str:
+        """
+        Pool the consensus programs of several k, cluster them, and keep the clusters that persist across k, each
+        represented by one of its programs: a set of programs that does not commit to a single k. See
+        :meth:`plot_pooled_clustermap` for choosing the cut. The result is stored in :attr:`pooled_consensus` under
+        ``name``, replacing any there, and the methods that take a k (:meth:`compute_loadings`,
+        :meth:`refit_consensus_factors_zscored_tpm_all_genes`) take the name in its place. The reconstruction errors of
+        the pooled consensus are forgotten, as they need updating.
+
+        The consensus of each k must have been computed: its programs are pooled as they are (with the density
+        threshold chosen for that k, which is recorded). They are clustered hierarchically with complete linkage, and
+        the dendrogram is cut at ``cutoff`` or into ``n_programs`` clusters (exactly one of them is given). A cluster
+        is kept if its persistence, the fraction of the values of k at which it has a member whose support (the
+        fraction of the replicate runs of its k that found it) is at least ``min_support``, is at least
+        ``min_persistence``. The programs are ordered by persistence.
+
+        Each kept cluster is represented by one of its members, among those with support of at least ``min_support``
+        (all of them, with a warning, if none has):
+
+        - ``"most_stable"``: the one whose replicate factors cluster most tightly (the highest silhouette in its
+          per-k consensus), so the program at the k where it is best determined.
+        - ``"medoid"``: the one with the least total distance to the others, its most typical version.
+        - ``"max_k"``: the one of the highest k, its most specific version.
+
+        A warning names the pairs of programs that are closer than the effective cutoff (the largest distance within a
+        cluster), which may be partly redundant in the non-negative least squares of the loadings: see the columns
+        ``nearest_distance`` and ``explained_by_others`` of the ``"programs"`` table.
+
+        Args:
+            k_values: The values of k to pool, by default all of them.
+            cutoff: The distance at which to cut the dendrogram: every two programs of a cluster are then at most
+                ``cutoff`` apart.
+            n_programs: The number of clusters to cut the dendrogram into, before the persistence filter.
+            min_persistence: The least persistence of a kept cluster, in [0, 1].
+            min_support: The least support of a program that counts toward persistence and can represent its cluster,
+                in [0, 1].
+            representative: How to choose the program that represents a cluster, in ["most_stable", "medoid",
+                "max_k"].
+            metric: The distance between two (L1-normalized) programs: ``"cosine"``, the Euclidean distance between the
+                L2-normalized programs, as in the per-k consensus, in [0, sqrt(2)]; or ``"hellinger"``, the Hellinger
+                distance between the programs as distributions over the genes, in [0, 1], which is less sensitive to how
+                concentrated a program is on its top genes (which changes with k).
+            name: The name to store the result under, by default ``"pooled_k{min}-{max}"`` from the values of k.
+
+        Returns:
+            The name.
+
+        Raises:
+            ValueError: If the consensus of a k is missing, a parameter is out of range, or no cluster is persistent
+                enough.
+        """
+        pooled = self._pooled_programs(k_values, metric)
+        result = cc.pooled_consensus(pooled, cutoff, n_programs, min_persistence, min_support, representative)
+        if name is None:
+            name = f"pooled_k{pooled.k_values[0]}-{pooled.k_values[-1]}"
+        self._pooled[name] = result
+        self._pooled_rec_error = None
+        return name
+
     # ---- passes over the cells ----
 
     def _cells(self, cdata: CellariumData | None) -> CellariumData:
@@ -517,11 +728,11 @@ class NMFOutput:
         accelerator: Accelerator = "auto",
         reconstruction_estimation_cell_fraction: float = 1.0,
         batch_size: int = _PASS_BATCH_SIZE,
-    ) -> dict[int, float]:
+    ) -> dict[int | str, float]:
         """
-        Calculate the reconstruction error (summed over the cells) of the consensus of each k, in a pass over the cells
-        or, to save time, an estimate of it from a pass over a random fraction of them. The error is stored in
-        :attr:`reconstruction_error`.
+        Calculate the reconstruction error (summed over the cells) of the consensus of each k, and of each pooled
+        consensus, in a pass over the cells or, to save time, an estimate of it from a pass over a random fraction of
+        them. The errors are stored in :attr:`reconstruction_error` and :attr:`pooled_reconstruction_error`.
 
         Args:
             cdata: The cells to read, by default :attr:`cdata`.
@@ -537,58 +748,69 @@ class NMFOutput:
                 as the loadings of every k are solved for, batch by batch.
 
         Returns:
-            The reconstruction error of each k that has a consensus.
+            The reconstruction error of each k that has a consensus, and of each pooled consensus (by name).
         """
-        consensus = self.consensus
+        consensus: dict[int | str, dict[str, Any]] = {
+            key: entry for entries in (self._consensus, self._pooled) for key, entry in entries.items()
+        }
+        if not consensus:
+            self.consensus  # raises, saying how to compute one
         cells, scale = _shard_sample(self._cells(cdata), reconstruction_estimation_cell_fraction)
-        rec_error = {k: 0.0 for k in consensus}
+        rec_error = {key: 0.0 for key in consensus}
         for batch in cells.predict_batches(
             self.nmf_module, device=resolve_device(accelerator), batch_size=batch_size, desc="Reconstruction error"
         ):
-            errors_keyed_by_k = self.model.reconstruction_error(
+            errors_keyed = self.model.reconstruction_error(
                 x_ng=batch["x_ng"], var_names_g=batch["var_names_g"], consensus_factors=consensus
             )
-            for k, error in errors_keyed_by_k.items():
-                rec_error[k] += error
+            for key, error in errors_keyed.items():
+                rec_error[key] += error
 
-        rec_error = {k: error * scale for k, error in rec_error.items()}
-        self._rec_error = rec_error
+        rec_error = {key: error * scale for key, error in rec_error.items()}
+        self._rec_error = {k: error for k, error in rec_error.items() if not isinstance(k, str)}
+        self._pooled_rec_error = {name: error for name, error in rec_error.items() if isinstance(name, str)}
         return rec_error
 
     @release_memory_after
     @torch.no_grad()
     def compute_loadings(
         self,
-        k: int,
-        key_added: str = "X_cnmf_k{k}",
+        k: int | str,
+        key_added: str = "X_cnmf_{key}",
         cdata: CellariumData | None = None,
         normalize: bool = True,
         accelerator: Accelerator = "auto",
         batch_size: int = _PASS_BATCH_SIZE,
     ) -> None:
         """
-        Compute the per-cell loadings of the consensus programs of ``k``, in a pass over the cells, and store them as
-        ``cdata.obsm[key_added]``, an array of shape ``(n_obs, k)`` in the order of the cells.
+        Compute the per-cell loadings of the consensus programs of ``k`` (or of the pooled consensus of that name), in a
+        pass over the cells, and store them as ``cdata.obsm[key_added]``, an array of shape ``(n_obs, n_programs)`` in
+        the order of the cells.
 
         The array is a read-only memory-mapped file in the temporary directory, which is deleted when the array is no
         longer used. A view of ``cdata`` copies the rows of its cells into memory if they fit in ``cdata.max_gb``, and
         otherwise reads them from the file as needed. If the pass is interrupted, nothing is stored.
 
         Args:
-            k: The number of consensus NMF factors. Its consensus must have been computed.
-            key_added: The key in ``obsm`` to store the loadings under, replacing any entry there. ``{k}`` is replaced
-                by ``k``.
+            k: The number of consensus NMF factors, whose consensus must have been computed, or the name of a pooled
+                consensus.
+            key_added: The key in ``obsm`` to store the loadings under, replacing any entry there. ``{key}`` (or
+                ``{k}``) is replaced by ``k``.
             cdata: The cells to compute loadings for, by default :attr:`cdata`. It is where they are stored.
             normalize: Whether to normalize the loadings of each cell to sum to 1.
             accelerator: The accelerator for the pass, in ["cpu", "mps", "cuda", "auto"].
             batch_size: The number of cells per batch of the pass. Large batches make the pass much faster (on a GPU).
         """
-        self._require_consensus(k)
+        entry = self._consensus_of(k)
         cdata = self._cells(cdata)
-        consensus = self.consensus
-        with ObsmWriter(cdata.n_obs, k) as writer:
+        consensus = {k: entry}
+        n_programs = entry["consensus_D_kg"].shape[0]
+        with ObsmWriter(cdata.n_obs, n_programs) as writer:
             for batch in cdata.predict_batches(
-                self.nmf_module, device=resolve_device(accelerator), batch_size=batch_size, desc=f"Loadings for k={k}"
+                self.nmf_module,
+                device=resolve_device(accelerator),
+                batch_size=batch_size,
+                desc=f"Loadings for {self._label(k)}",
             ):
                 alpha_nk = self.model.infer_loadings(
                     x_ng=batch["x_ng"],
@@ -599,13 +821,13 @@ class NMFOutput:
                     normalize=normalize,
                 )
                 writer.write(batch["row_indices_n"].numpy(), alpha_nk.cpu().numpy())
-        cdata.obsm[key_added.format(k=k)] = writer.result
+        cdata.obsm[key_added.format(key=k, k=k)] = writer.result
 
     @release_memory_after
     @torch.no_grad()
     def refit_consensus_factors_zscored_tpm_all_genes(
         self,
-        k: int,
+        k: int | str,
         normalize_loadings: bool = False,
         mean_g: torch.Tensor | None = None,
         std_g: torch.Tensor | None = None,
@@ -625,7 +847,7 @@ class NMFOutput:
         compensated summation).
 
         Args:
-            k: The run identifier, i.e. the number of factors to use from self.consensus to refit.
+            k: The number of factors whose consensus to refit, or the name of a pooled consensus.
             normalize_loadings: Whether to normalize the inferred loadings. False for Kotliar default.
             mean_g: The mean expression of each gene for Z-scoring.
                 NOTE: should be TPM normalized stats. By default (if none of ``mean_g``, ``std_g`` and ``var_names_g``
@@ -641,7 +863,9 @@ class NMFOutput:
         Returns:
             A dictionary with the refitted factors ``"factors_kg"`` and the gene names ``"var_names_g"``.
         """
-        self._require_consensus(k)
+        entry = self._consensus_of(k)
+        consensus = {k: entry}
+        n_programs = entry["consensus_D_kg"].shape[0]
         cdata = self._cells(cdata)
         device = resolve_device(accelerator)
         given = [mean_g is not None, std_g is not None, var_names_g is not None]
@@ -660,13 +884,13 @@ class NMFOutput:
         sums: _ZScoredRegressionSums | None = None
         counts_var_names_g: np.ndarray | None = None
         batches = cdata.predict_batches(
-            self.nmf_module, device=device, batch_size=batch_size, desc=f"Refitting k={k}", keep_counts=True
+            self.nmf_module, device=device, batch_size=batch_size, desc=f"Refitting {self._label(k)}", keep_counts=True
         )
         for batch in batches:
             loadings_nk = self.model.infer_loadings(
                 x_ng=batch["x_ng"],
                 var_names_g=batch["var_names_g"],
-                consensus_factors=self.consensus,
+                consensus_factors=consensus,
                 k=k,
                 normalize=normalize_loadings,
             )
@@ -681,7 +905,7 @@ class NMFOutput:
                     )
                 position = torch.as_tensor(position_g)
                 sums = _ZScoredRegressionSums(
-                    k,
+                    n_programs,
                     mean_g=torch.as_tensor(mean_g)[position].to(device),
                     sigma_g=torch.as_tensor(std_g)[position].to(device, dtype) + _ZSCORE_EPS,
                     dtype=dtype,
@@ -698,7 +922,10 @@ class NMFOutput:
 
         assert sums is not None and counts_var_names_g is not None, "predict_batches yielded no batches"
         ols_solver = StreamingOrdinaryLeastSquares(
-            var_names_g=np.arange(k).astype(str), n_targets=len(counts_var_names_g), univariate=False, ridge_penalty=0.0
+            var_names_g=np.arange(n_programs).astype(str),
+            n_targets=len(counts_var_names_g),
+            univariate=False,
+            ridge_penalty=0.0,
         ).to(device=device, dtype=dtype)
         ols_solver.add_sums(**sums.sums())
         factors_kg = ols_solver.solve()
@@ -826,23 +1053,30 @@ class NMFOutput:
     def k_selection_plot(self) -> None:
         """
         Make the k-selection plot with stability and reconstruction error curves as a function of k, for the k that have
-        both a consensus and a reconstruction error.
+        both a consensus and a reconstruction error. The reconstruction error of each pooled consensus that has one is
+        drawn as a star at its number of programs, for comparison with the consensus of a single k.
         """
         consensus, rec_error = self.consensus, self.reconstruction_error
         ks = sorted(set(consensus) & set(rec_error))
         if not ks:
             raise RuntimeError("No k has both a consensus and a reconstruction error.")
+        pooled_rec_error = self._pooled_rec_error or {}
         plots.plot_k_selection(
             stability={k: consensus[k]["stability"] for k in ks},
             reconstruction_error={k: rec_error[k] for k in ks},
+            pooled={
+                name: (self._pooled[name]["consensus_D_kg"].shape[0], error)
+                for name, error in pooled_rec_error.items()
+                if name in self._pooled
+            },
         )
 
     # ---- save and load ----
 
     def save(self, path: str) -> None:
         """
-        Save the factors of the replicate runs, the transforms, the consensus and the reconstruction error (but not
-        :attr:`cdata`) to ``path``, for :meth:`load`.
+        Save the factors of the replicate runs, the transforms, the consensus (per k and pooled) and the reconstruction
+        errors (but not :attr:`cdata`) to ``path``, for :meth:`load`.
         """
         torch.save(
             {
@@ -853,6 +1087,8 @@ class NMFOutput:
                 "transforms": list(self.nmf_module.transforms),
                 "consensus": self._consensus,
                 "rec_error": self._rec_error,
+                "pooled": self._pooled,
+                "pooled_rec_error": self._pooled_rec_error,
             },
             path,
         )
@@ -860,20 +1096,31 @@ class NMFOutput:
     @classmethod
     def load(cls, path: str, cdata: CellariumData) -> "NMFOutput":
         """
-        Load an :class:`NMFOutput` saved with :meth:`save`, bound to the cells ``cdata``.
+        Load an :class:`NMFOutput` saved with :meth:`save`, bound to the cells ``cdata``. The per-program statistics
+        of a consensus saved before they existed are recomputed (the consensus itself is deterministic, so it is
+        unchanged).
 
         .. warning::
             The file holds pickled transforms, so load only files that you trust.
         """
         state = torch.load(path, map_location="cpu", weights_only=False)
-        if state.get("format_version") != _FORMAT_VERSION:
+        if state.get("format_version") not in _READABLE_FORMAT_VERSIONS:
             raise ValueError(
-                f"{path!r} has format version {state.get('format_version')}, but this version reads {_FORMAT_VERSION}."
+                f"{path!r} has format version {state.get('format_version')}, but this version reads "
+                f"{list(_READABLE_FORMAT_VERSIONS)}."
             )
         shell = _shell_module(state["var_names_g"], state["factors"], state["cpu_transforms"], state["transforms"])
         output = cls(shell, cdata)
         output._consensus = state["consensus"]
         output._rec_error = state["rec_error"]
+        output._pooled = state.get("pooled", {})
+        output._pooled_rec_error = state.get("pooled_rec_error")
+        for k, result in output._consensus.items():
+            if not cc.has_program_statistics(result):
+                recomputed = cc.consensus_factors(
+                    output.model.factors_dict[k], result["density_threshold"], result["local_neighborhood_size"]
+                )
+                result.update({key: recomputed[key] for key in cc.PROGRAM_STATISTICS_KEYS})
         return output
 
 
