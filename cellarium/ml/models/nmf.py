@@ -215,6 +215,11 @@ def solve_nnls_fista(
     ``check_every`` iterations only: checking it makes the host wait for the device, which costs much more than an
     iteration, so checking every iteration makes the solve several times slower on a GPU.
 
+    At each check, the columns that have converged (in every problem of the batch dimensions) are set aside and no
+    longer iterated, which changes no result, as the columns are independent. A few columns usually converge much more
+    slowly than the rest (for the loadings of a batch of cells, some cells take several times the median number of
+    iterations), and without this the solve would keep iterating every column until the slowest has converged.
+
     Args:
         A: Coefficient matrix of shape (..., m, n)
         B: Right-hand side of shape (..., m, k)
@@ -225,9 +230,8 @@ def solve_nnls_fista(
     Returns:
         x: Solution of shape (..., n, k) with x >= 0
     """
-    # Handle batch dimensions
-    *batch_dims, m, n = A.shape
-    *batch_dims_B, m_B, k = B.shape
+    m = A.shape[-2]
+    m_B, k = B.shape[-2:]
 
     assert m == m_B, f"Incompatible dimensions: A has {m} rows, B has {m_B} rows"
 
@@ -247,11 +251,15 @@ def solve_nnls_fista(
         # AtA is symmetric: eigvalsh is exact, and its eigenvalues are real and in ascending order
         L = torch.linalg.eigvalsh(AtA)[..., -1:].clamp(min=1e-12).unsqueeze(-1)  # (..., 1, 1)
 
-    x = torch.zeros(*batch_dims, n, k, device=A.device, dtype=A.dtype)
+    solution = torch.zeros_like(AtB)  # (..., n, k): the result of every column
+    # the columns that are still iterated (their positions among the columns of B), and the iterates of those only
+    active = torch.arange(k, device=A.device)
+    x = solution
     y = x
     t = 1.0  # the momentum is the same for every problem of the batch: a number, not a tensor on the device
-    # the columns that have converged, and their values at the first check at which they had
-    converged = torch.zeros(*batch_dims, 1, k, device=A.device, dtype=torch.bool)
+    # the active columns that have converged in some problems of the batch, and their values at the first check at which
+    # they had
+    converged = torch.zeros(*AtB.shape[:-2], 1, k, device=A.device, dtype=torch.bool)
     result = x
 
     for i in range(1, max_iter + 1):
@@ -267,10 +275,19 @@ def solve_nnls_fista(
             change = torch.linalg.norm(x - x_old, dim=-2, keepdim=True)
             result = torch.where(converged, result, x)  # the columns that converge now keep this value
             converged = converged | (change <= rtol * torch.linalg.norm(x, dim=-2, keepdim=True))
-            if converged.all():
-                return result
+            done = converged.flatten(end_dim=-2).all(dim=0)  # converged in every problem
+            n_done = int(done.sum())
+            if n_done == len(active):
+                solution[..., active] = result
+                return solution
+            if n_done > 0:
+                solution[..., active[done]] = result[..., done]
+                keep = ~done
+                active = active[keep]
+                x, y, AtB, result, converged = (v[..., keep] for v in (x, y, AtB, result, converged))
 
-    return torch.where(converged, result, x)
+    solution[..., active] = torch.where(converged, result, x)
+    return solution
 
 
 @torch.compile()

@@ -43,6 +43,13 @@ _TPM_TARGET_COUNT = 1_000_000
 _ZSCORE_EPS = 1e-12  # added to the standard deviation of each gene, as by ZScore
 # the most elements of the temporary (stored counts x programs) array of a sum over the counts of a batch
 _MAX_SCATTER_ELEMENTS = 2**25
+# The number of cells per batch of the passes over the cells. The loadings of a batch are solved for by FISTA, whose
+# iterations cost mostly a fixed amount of time each (the launch of a few small kernels) for up to tens of thousands of
+# cells, so large batches make the passes several times faster. The refit also keeps the counts of all the genes of
+# each batch, which a batch of 32768 cells with ~2000 stored counts each makes ~1 GB, for every batch that the
+# dataloader workers have ready (by default two per worker), hence its smaller default.
+_PASS_BATCH_SIZE = 32768
+_REFIT_BATCH_SIZE = 8192
 
 Accelerator = Literal["cpu", "mps", "cuda", "auto"]
 
@@ -509,6 +516,7 @@ class NMFOutput:
         cdata: CellariumData | None = None,
         accelerator: Accelerator = "auto",
         reconstruction_estimation_cell_fraction: float = 1.0,
+        batch_size: int = _PASS_BATCH_SIZE,
     ) -> dict[int, float]:
         """
         Calculate the reconstruction error (summed over the cells) of the consensus of each k, in a pass over the cells
@@ -525,6 +533,8 @@ class NMFOutput:
                 all the cells is estimated as their number times the mean error of the cells of the sample. Every k is
                 estimated from the same cells, so the noise of the sample largely cancels in the comparison of the k:
                 for choosing k, a few percent of a large dataset (``0.05`` of 100M cells is ~5M cells) is plenty.
+            batch_size: The number of cells per batch of the pass. Large batches make the pass much faster (on a GPU),
+                as the loadings of every k are solved for, batch by batch.
 
         Returns:
             The reconstruction error of each k that has a consensus.
@@ -533,7 +543,7 @@ class NMFOutput:
         cells, scale = _shard_sample(self._cells(cdata), reconstruction_estimation_cell_fraction)
         rec_error = {k: 0.0 for k in consensus}
         for batch in cells.predict_batches(
-            self.nmf_module, device=resolve_device(accelerator), desc="Reconstruction error"
+            self.nmf_module, device=resolve_device(accelerator), batch_size=batch_size, desc="Reconstruction error"
         ):
             errors_keyed_by_k = self.model.reconstruction_error(
                 x_ng=batch["x_ng"], var_names_g=batch["var_names_g"], consensus_factors=consensus
@@ -554,6 +564,7 @@ class NMFOutput:
         cdata: CellariumData | None = None,
         normalize: bool = True,
         accelerator: Accelerator = "auto",
+        batch_size: int = _PASS_BATCH_SIZE,
     ) -> None:
         """
         Compute the per-cell loadings of the consensus programs of ``k``, in a pass over the cells, and store them as
@@ -570,13 +581,14 @@ class NMFOutput:
             cdata: The cells to compute loadings for, by default :attr:`cdata`. It is where they are stored.
             normalize: Whether to normalize the loadings of each cell to sum to 1.
             accelerator: The accelerator for the pass, in ["cpu", "mps", "cuda", "auto"].
+            batch_size: The number of cells per batch of the pass. Large batches make the pass much faster (on a GPU).
         """
         self._require_consensus(k)
         cdata = self._cells(cdata)
         consensus = self.consensus
         with ObsmWriter(cdata.n_obs, k) as writer:
             for batch in cdata.predict_batches(
-                self.nmf_module, device=resolve_device(accelerator), desc=f"Loadings for k={k}"
+                self.nmf_module, device=resolve_device(accelerator), batch_size=batch_size, desc=f"Loadings for k={k}"
             ):
                 alpha_nk = self.model.infer_loadings(
                     x_ng=batch["x_ng"],
@@ -600,6 +612,7 @@ class NMFOutput:
         var_names_g: np.ndarray | None = None,
         cdata: CellariumData | None = None,
         accelerator: Accelerator = "auto",
+        batch_size: int = _REFIT_BATCH_SIZE,
     ) -> dict[str, torch.Tensor | np.ndarray]:
         """
         Refit the consensus factors using all genes, after TPM normalization, and Z-scoring, in a pass over the cells.
@@ -621,6 +634,9 @@ class NMFOutput:
             var_names_g: The names of the genes for Z-scoring.
             cdata: The cells to read, by default :attr:`cdata`.
             accelerator: The accelerator for the pass, in ["cpu", "mps", "cuda", "auto"].
+            batch_size: The number of cells per batch of the pass. Large batches make the pass faster (on a GPU), but
+                each batch also holds the counts of all the genes of its cells, in the memory of the dataloader workers
+                (which hold several batches each) and of the device.
 
         Returns:
             A dictionary with the refitted factors ``"factors_kg"`` and the gene names ``"var_names_g"``.
@@ -643,7 +659,9 @@ class NMFOutput:
         tpm_eps = NormalizeTotal(target_count=_TPM_TARGET_COUNT).eps
         sums: _ZScoredRegressionSums | None = None
         counts_var_names_g: np.ndarray | None = None
-        batches = cdata.predict_batches(self.nmf_module, device=device, desc=f"Refitting k={k}", keep_counts=True)
+        batches = cdata.predict_batches(
+            self.nmf_module, device=device, batch_size=batch_size, desc=f"Refitting k={k}", keep_counts=True
+        )
         for batch in batches:
             loadings_nk = self.model.infer_loadings(
                 x_ng=batch["x_ng"],
@@ -694,6 +712,7 @@ class NMFOutput:
         cdata: CellariumData | None = None,
         accelerator: Accelerator = "auto",
         reconstruction_estimation_cell_fraction: float = 1.0,
+        batch_size: int = _PASS_BATCH_SIZE,
     ) -> None:
         """
         Compute the stability and reconstruction error as a function of k, using the Kotliar default hyperparameters
@@ -706,6 +725,7 @@ class NMFOutput:
             accelerator: The accelerator for the pass, in ["cpu", "mps", "cuda", "auto"].
             reconstruction_estimation_cell_fraction: The fraction of the cells to estimate the reconstruction error
                 from (see :meth:`calculate_reconstruction_error`), by default all of them.
+            batch_size: The number of cells per batch of the pass (see :meth:`calculate_reconstruction_error`).
         """
         _check_cell_fraction(reconstruction_estimation_cell_fraction)
         self.compute_consensus_factors(
@@ -713,20 +733,21 @@ class NMFOutput:
             density_threshold=_KOTLIAR_DENSITY_THRESHOLD,
             local_neighborhood_size=_KOTLIAR_LOCAL_NEIGHBORHOOD_SIZE,
         )
-        self.calculate_reconstruction_error(cdata, accelerator, reconstruction_estimation_cell_fraction)
+        self.calculate_reconstruction_error(cdata, accelerator, reconstruction_estimation_cell_fraction, batch_size)
 
     def default_k_selection_plot(
         self,
         cdata: CellariumData | None = None,
         accelerator: Accelerator = "auto",
         reconstruction_estimation_cell_fraction: float = 1.0,
+        batch_size: int = _PASS_BATCH_SIZE,
     ) -> None:
         """
         Make a k-selection plot with stability and reconstruction error curves as a function of k.
         This uses the Kotliar default hyperparameters to run consensus (see :meth:`default_k_selection`, which has the
         arguments).
         """
-        self.default_k_selection(cdata, accelerator, reconstruction_estimation_cell_fraction)
+        self.default_k_selection(cdata, accelerator, reconstruction_estimation_cell_fraction, batch_size)
         self.k_selection_plot()
 
     def maximal_stability_k_selection(
@@ -738,6 +759,7 @@ class NMFOutput:
         cdata: CellariumData | None = None,
         accelerator: Accelerator = "auto",
         reconstruction_estimation_cell_fraction: float = 1.0,
+        batch_size: int = _PASS_BATCH_SIZE,
     ) -> None:
         """
         Compute the stability and reconstruction error as a function of k. This uses the Kotliar default
@@ -756,6 +778,7 @@ class NMFOutput:
             accelerator: The accelerator for the pass, in ["cpu", "mps", "cuda", "auto"].
             reconstruction_estimation_cell_fraction: The fraction of the cells to estimate the reconstruction error
                 from (see :meth:`calculate_reconstruction_error`), by default all of them.
+            batch_size: The number of cells per batch of the pass (see :meth:`calculate_reconstruction_error`).
         """
         _check_cell_fraction(reconstruction_estimation_cell_fraction)
         for k in tqdm(self.k_values, desc="Searching for best density thresholds", unit="k"):
@@ -770,7 +793,7 @@ class NMFOutput:
             except ValueError as error:
                 raise ValueError(f"k={k}: {error}") from error
         self._rec_error = None
-        self.calculate_reconstruction_error(cdata, accelerator, reconstruction_estimation_cell_fraction)
+        self.calculate_reconstruction_error(cdata, accelerator, reconstruction_estimation_cell_fraction, batch_size)
 
     def maximal_stability_k_selection_plot(
         self,
@@ -781,6 +804,7 @@ class NMFOutput:
         cdata: CellariumData | None = None,
         accelerator: Accelerator = "auto",
         reconstruction_estimation_cell_fraction: float = 1.0,
+        batch_size: int = _PASS_BATCH_SIZE,
     ) -> None:
         """
         Make a k-selection plot with stability and reconstruction error curves as a function of k, with the density
@@ -795,6 +819,7 @@ class NMFOutput:
             cdata=cdata,
             accelerator=accelerator,
             reconstruction_estimation_cell_fraction=reconstruction_estimation_cell_fraction,
+            batch_size=batch_size,
         )
         self.k_selection_plot()
 

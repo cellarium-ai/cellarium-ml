@@ -417,7 +417,7 @@ def test_an_interrupted_pass_stores_nothing(output, cdata, monkeypatch):
 
     monkeypatch.setattr(output.model, "infer_loadings", interrupt_after_one_batch)
     with pytest.raises(KeyboardInterrupt):
-        output.compute_loadings(2, accelerator="cpu")
+        output.compute_loadings(2, accelerator="cpu", batch_size=cdata.n_obs // 2)  # in more than one batch
     assert "X_cnmf_k2" not in cdata.obsm
 
 
