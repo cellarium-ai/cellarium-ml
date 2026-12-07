@@ -204,7 +204,7 @@ def test_pca_embedding_matches_projection_computed_by_hand(counts_and_cdata):
 
 
 def test_geometric_sketch_raises_without_obs_names_key(cdata):
-    del cdata.datamodule.batch_keys["obs_names_n"]
+    del cdata.datamodule.predict_batch_keys["obs_names_n"]
     with pytest.raises(ValueError):
         geometric_sketch(cdata, target_n_cells=10)
 

@@ -307,11 +307,11 @@ def _data_config(cdata: CellariumData) -> dict[str, Any]:
             )
             raise ValueError(f"The data field {name!r} cannot be read by a config{hint}: {error}") from error
 
-    # the other arguments of the datamodule, as they are now
+    # the other arguments of the datamodule, as they are now (the fields read only for prediction are not for a fit)
     arguments = {
         name: getattr(datamodule, name, value)
         for name, value in datamodule.hparams.items()
-        if name not in ("dadc", "batch_keys")
+        if name not in ("dadc", "batch_keys", "predict_batch_keys")
     }
     return {"dadc": dadc_config, "batch_keys": batch_keys, **_render(arguments, None)}
 

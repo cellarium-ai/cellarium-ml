@@ -13,6 +13,7 @@ pytest.importorskip("deltacells._core")
 
 from cellarium.ml.api import CellariumData, create_deltacells_dataset  # noqa: E402
 from cellarium.ml.api.cellariumdata import DeltaCellsLazyObs  # noqa: E402
+from tests.api.helpers import train_batches_with_cell_names  # noqa: E402
 
 
 def _obs(h5ad_paths: list[str]) -> pd.DataFrame:
@@ -123,12 +124,12 @@ def test_var_matches_the_h5ad_files(dcdata, h5ad_paths):
 def test_batches_match_the_h5ad_files_in_cell_order(dcdata, h5ad_paths):
     cdata_h5ad = CellariumData(h5ad_paths=h5ad_paths, batch_size=4, shuffle=False)
     expected_x = {}
-    for batch in cdata_h5ad.datamodule.train_dataloader():
+    for batch in train_batches_with_cell_names(cdata_h5ad.datamodule):
         for name, row in zip(batch["obs_names_n"], batch["x_ng"].to_dense().numpy()):
             expected_x[name] = pd.Series(row, index=batch["var_names_g"])
 
     names = []
-    for batch in dcdata.datamodule.train_dataloader():
+    for batch in train_batches_with_cell_names(dcdata.datamodule):
         for name, row in zip(batch["obs_names_n"], batch["x_ng"].to_dense().numpy()):
             names.append(name)
             pd.testing.assert_series_equal(

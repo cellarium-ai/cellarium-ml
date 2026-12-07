@@ -10,6 +10,7 @@ from cellarium.ml.api._view_collections import RamCollection, unwrap_collection
 from cellarium.ml.api.cellariumdata import CellariumData
 from cellarium.ml.api.preprocessing import highly_variable_genes
 from cellarium.ml.api.tools import pca
+from tests.api.helpers import train_batches_with_cell_names
 
 # 40 cells in two h5ad files of 20 (as h5ad files, or as a deltacells dataset in tiles of 15), as in the `cdata` fixture
 # (tests/api/conftest.py), but read by dataloader workers, as the data of a real analysis is
@@ -53,7 +54,7 @@ def test_dataloader_workers_read_the_cells_in_memory_as_the_cells_were_before(cd
     reference = dict(zip(whole.obs_names, whole.X.toarray()))
 
     names = []
-    for batch in ram.datamodule.train_dataloader():  # read by two worker processes
+    for batch in train_batches_with_cell_names(ram.datamodule):  # read by two worker processes
         for name, row in zip(batch["obs_names_n"], batch["x_ng"].to_dense().numpy()):
             assert np.array_equal(row, reference[name])
             names.append(name)

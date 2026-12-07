@@ -18,7 +18,7 @@ from cellarium.ml.api._rebatch import (
 )
 from cellarium.ml.api._view_collections import ViewCollection
 from cellarium.ml.api.cellariumdata import CellariumData
-from cellarium.ml.utilities.data import to_torch_sparse_csr
+from cellarium.ml.utilities.data import AnnDataField, to_torch_sparse_csr
 
 # the `cdata` fixture (tests/api/conftest.py): 40 cells in two h5ad files of 20, as h5ad files or as a deltacells
 # dataset in tiles of 15, with obs columns `cell_type` and `n_counts`
@@ -82,7 +82,8 @@ def _datamodule(cdata, cls, positions=SCATTERED, **kwargs):
     view = cdata[positions]
     settings = dict(
         dadc=view.datamodule.dadc,
-        batch_keys=dict(view.datamodule.batch_keys),
+        # with the names of the cells (which only prediction reads in the api), to check which cells are read
+        batch_keys={**view.datamodule.batch_keys, "obs_names_n": AnnDataField(attr="obs_names")},
         batch_size=8,
         iteration_strategy="same_order",
         shuffle=False,

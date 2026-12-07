@@ -56,6 +56,7 @@ from cellarium.ml.api.utils import (
     validate_h5ad_obs_schemas,
     write_obs_parquet,
 )
+from cellarium.ml.core.datamodule import make_dataloader
 from cellarium.ml.data import (
     DistributedAnnDataCollection,
     DistributedCollection,
@@ -140,12 +141,14 @@ def _build_datamodule(
             "var_names_g": AnnDataField(attr="var_names", convert_fn=convert_fn)
             if var_key is None
             else AnnDataField(attr="var", key=var_key, convert_fn=convert_fn),
-            "obs_names_n": AnnDataField(attr="obs_names"),
             **{
                 batch_key: AnnDataField(attr="obs", key=col, convert_fn=fn)
                 for batch_key, (col, fn) in obs_columns.items()
             },
         },
+        # the names of the cells are for writing out predictions; for training they would be millions of strings sent
+        # from the dataloader workers for nothing
+        predict_batch_keys={"obs_names_n": AnnDataField(attr="obs_names")},
         batch_size=batch_size,
         shuffle=shuffle,
         train_size=train_size,
@@ -1137,6 +1140,7 @@ def _clone_datamodule(
     clone = ShardChunkDataModule(
         dadc=dadc,
         batch_keys=dict(datamodule.batch_keys),
+        predict_batch_keys=dict(datamodule.predict_batch_keys),
         batch_size=datamodule.batch_size,
         iteration_strategy=datamodule.iteration_strategy,
         shuffle=datamodule.shuffle,
@@ -2203,10 +2207,11 @@ class CellariumData:
         if batch_keys is None:
             used, _ = _data_fields_used(module)
             trained_with = (checkpoint.get("datamodule_hyper_parameters") or {}).get("batch_keys") or {}
+            provided = self._datamodule.batch_keys_of("predict")
             batch_keys = {
                 name: field
                 for name, field in trained_with.items()
-                if isinstance(field, AnnDataField) and name not in self._datamodule.batch_keys and name in used
+                if isinstance(field, AnnDataField) and name not in provided and name in used
             }
             for name, absent in self._absent_obs_columns(batch_keys).items():
                 raise ValueError(
@@ -2271,12 +2276,13 @@ class CellariumData:
             )
         trained = self._trained_modules[key]
         _, required = _data_fields_used(trained.module)
-        missing = sorted(required - set(self._datamodule.batch_keys) - set(trained.batch_keys))
+        provided = self._datamodule.batch_keys_of("predict")  # the module is used to predict
+        missing = sorted(required - set(provided) - set(trained.batch_keys))
         if missing:
             source = trained.config.get("source")
             raise ValueError(
                 f"The module '{key}' needs the data fields {missing}, which cdata.datamodule does not provide "
-                f"(it provides {sorted(self._datamodule.batch_keys)}) and the batch_keys of the module do not include. "
+                f"(it provides {sorted(provided)}) and the batch_keys of the module do not include. "
                 "Load the module again, saying where to find them in the data, for example "
                 f"cdata.load_module_from_ckpt({'path' if source is None else repr(source)}, '{key}', "
                 f"batch_keys={{{', '.join(f'{name!r}: AnnDataField(attr=..., key=...)' for name in missing)}}}), "
@@ -2313,9 +2319,9 @@ class CellariumData:
         cover exactly the cells of this data, in an order that is not the order of the cells (the data is read
         efficiently, by dataloader workers each reading a contiguous stretch), so every batch carries the positions of
         its cells as ``batch["row_indices_n"]`` (a tensor of positions in this data, i.e. in ``obs``) for putting
-        per-cell results in their place. The batch has the fields of ``datamodule.batch_keys``, which include
-        ``"x_ng"``, ``"var_names_g"`` and ``"obs_names_n"``, and the iteration raises a ``RuntimeError`` at the end if
-        it did not cover all the cells.
+        per-cell results in their place. The batch has the fields of ``datamodule.batch_keys`` and
+        ``datamodule.predict_batch_keys``, which include ``"x_ng"``, ``"var_names_g"`` and ``"obs_names_n"``, and the
+        iteration raises a ``RuntimeError`` at the end if it did not cover all the cells.
 
         With a ``module``, each batch is what the model of the module would see: the module's ``cpu_transforms`` are
         applied by the dataloader workers (as in training), and the rest of its ``transforms`` (those of
@@ -2367,7 +2373,7 @@ class CellariumData:
         dataset_class = _PositionedChunkDataset if by_shard else _PositionedDataset
         dataset = dataset_class(
             dadc=datamodule.dadc,
-            batch_keys=dict(datamodule.batch_keys),
+            batch_keys=datamodule.batch_keys_of("predict"),
             batch_size=batch_size,
             iteration_strategy="cache_efficient",
             shuffle=False,
@@ -2386,7 +2392,7 @@ class CellariumData:
         loader = (
             make_loader(dataset, **loader_arguments)
             if isinstance(dataset, ShardChunkDataset)
-            else torch.utils.data.DataLoader(dataset, **loader_arguments)
+            else make_dataloader(dataset, **loader_arguments)
         )
 
         target = None if device is None else torch.device(device)

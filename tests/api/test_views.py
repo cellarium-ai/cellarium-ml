@@ -15,6 +15,7 @@ from cellarium.ml.api.tools import pca
 from cellarium.ml.data import DistributedAnnDataCollection
 from cellarium.ml.models import OnePassMeanVarStd
 from cellarium.ml.utilities.data import AnnDataField, categories_to_codes
+from tests.api.helpers import train_batches_with_cell_names
 
 # the `cdata` fixture (tests/api/conftest.py): 40 cells in two h5ad files of 20, as h5ad files or as a deltacells
 # dataset in tiles of 15, with obs columns `cell_type` and `n_counts`
@@ -28,7 +29,7 @@ def _expected_x(cdata: CellariumData, positions: np.ndarray) -> np.ndarray:
 def _epoch(cdata: CellariumData) -> dict:
     """Everything the (training) dataloader of ``cdata`` yields in one epoch."""
     names, rows, sizes = [], [], []
-    for batch in cdata.datamodule.train_dataloader():
+    for batch in train_batches_with_cell_names(cdata.datamodule):
         names.extend(batch["obs_names_n"])
         rows.append(batch["x_ng"].to_dense().numpy())
         sizes.append(len(batch["obs_names_n"]))

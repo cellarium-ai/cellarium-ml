@@ -18,6 +18,7 @@ from torch.utils._pytree import tree_map
 
 from cellarium.ml import CellariumAnnDataDataModule, CellariumModule, CellariumPipeline
 from cellarium.ml.api._cell_ids import CELL_ID_COLUMN
+from cellarium.ml.api._datamodule_context import temporary_batch_keys
 from cellarium.ml.api._obsm_storage import ObsmWriter
 from cellarium.ml.api._sparse_rows import SparseRowCollector
 from cellarium.ml.api._view_collections import ViewCollection, _estimate, available_memory_bytes, shard_blocks
@@ -28,7 +29,7 @@ from cellarium.ml.models.model import CellariumModel, PredictMixin, TransformPre
 from cellarium.ml.transforms import Densify, Filter, Log1p, NormalizeTotal
 from cellarium.ml.transforms.base import STAGES, CellariumTransform
 from cellarium.ml.utilities.core import call_func_with_batch
-from cellarium.ml.utilities.data import collate_fn, sparse_tensor_to_scipy_csr
+from cellarium.ml.utilities.data import AnnDataField, collate_fn, sparse_tensor_to_scipy_csr
 from cellarium.ml.utilities.testing import assert_arrays_equal, assert_columns_and_array_lengths_equal
 
 
@@ -305,8 +306,13 @@ def _geometric_sketch(
     store: tuple[str, TrainedModule] | None = None,
 ) -> dict[str, anndata.AnnData | CellariumModule | pd.Series]:
     datamodule: CellariumAnnDataDataModule = cdata.datamodule
-    if "obs_names_n" not in datamodule.batch_keys:
-        raise ValueError("batch_keys in the datamodule needs to contain key 'obs_names_n' for geometric_sketch.")
+    # the sketch is of cell names, so its pass reads them (as prediction does, but training otherwise does not)
+    obs_names_field = datamodule.batch_keys_of("predict").get("obs_names_n")
+    if not isinstance(obs_names_field, AnnDataField):
+        raise ValueError(
+            "The datamodule needs the field 'obs_names_n' (in its batch_keys or predict_batch_keys) for "
+            "geometric_sketch."
+        )
 
     if n_pcs is not None:
         if embedding_module is None:
@@ -382,7 +388,8 @@ def _geometric_sketch(
     datamodule_shuffle_seed = datamodule.shuffle_seed
     datamodule.shuffle_seed = seed
     try:
-        trainer.fit(module, datamodule)
+        with temporary_batch_keys(datamodule, {"obs_names_n": obs_names_field}):
+            trainer.fit(module, datamodule)
     finally:
         datamodule.shuffle_seed = datamodule_shuffle_seed
         # the trainer and the module refer to each other, which would keep the module (and the sketch it holds, on

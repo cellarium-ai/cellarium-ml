@@ -29,6 +29,7 @@ from cellarium.ml.api.cellariumdata import CellariumData, CellariumDataView
 from cellarium.ml.api.deltacells_store import write_collection_to_deltacells
 from cellarium.ml.data import DeltaCellsBatch, DistributedCollection, DistributedDeltaCellsCollection
 from cellarium.ml.utilities.data import AnnDataField, categories_to_codes
+from tests.api.helpers import train_batches_with_cell_names
 
 # the `cdata` fixture (tests/api/conftest.py): 40 cells in two h5ad files of 20, as h5ad files or as a deltacells
 # dataset in tiles of 15, with obs columns `cell_type` and `n_counts`
@@ -38,7 +39,7 @@ POSITIONS = np.array([0, 1, 5, 6, 7, 16, 19, 20, 21, 22, 30, 33, 39])
 
 def _epoch(cdata: CellariumData) -> dict:
     names, rows = [], []
-    for batch in cdata.datamodule.train_dataloader():
+    for batch in train_batches_with_cell_names(cdata.datamodule):
         names.extend(batch["obs_names_n"])
         rows.append(batch["x_ng"].to_dense().numpy())
     return {"names": names, "x": np.concatenate(rows)}
