@@ -13,6 +13,7 @@ pytest.importorskip("deltacells._core")
 
 from cellarium.ml.api import CellariumData, create_deltacells_dataset  # noqa: E402
 from cellarium.ml.api.cellariumdata import DeltaCellsLazyObs  # noqa: E402
+from tests.api.helpers import train_batches_with_cell_names  # noqa: E402
 
 
 def _obs(h5ad_paths: list[str]) -> pd.DataFrame:
@@ -123,12 +124,12 @@ def test_var_matches_the_h5ad_files(dcdata, h5ad_paths):
 def test_batches_match_the_h5ad_files_in_cell_order(dcdata, h5ad_paths):
     cdata_h5ad = CellariumData(h5ad_paths=h5ad_paths, batch_size=4, shuffle=False)
     expected_x = {}
-    for batch in cdata_h5ad.datamodule.train_dataloader():
+    for batch in train_batches_with_cell_names(cdata_h5ad.datamodule):
         for name, row in zip(batch["obs_names_n"], batch["x_ng"].to_dense().numpy()):
             expected_x[name] = pd.Series(row, index=batch["var_names_g"])
 
     names = []
-    for batch in dcdata.datamodule.train_dataloader():
+    for batch in train_batches_with_cell_names(dcdata.datamodule):
         for name, row in zip(batch["obs_names_n"], batch["x_ng"].to_dense().numpy()):
             names.append(name)
             pd.testing.assert_series_equal(
@@ -167,6 +168,30 @@ def test_obs_queries(dcdata, h5ad_paths):
     frame = obs.to_frame()
     assert list(frame.index) == list(range(len(expected)))
     assert list(frame.columns) == ["cell_type", "n_counts"]
+
+
+def test_obs_columns_are_fetched_together_with_the_progress_shown(dcdata, monkeypatch, capsys):
+    store = dcdata.obs._store
+    local_before = set(store.localized_columns())
+    calls: list[list[str]] = []
+    localize = store.localize
+
+    def spy(columns, **kwargs):
+        calls.append(list(columns))
+        return localize(columns, **kwargs)
+
+    monkeypatch.setattr(store, "localize", spy)
+    view = dcdata[np.arange(dcdata.n_obs) % 2 == 0]
+    view.sample_per_group(["cell_type", "n_counts"], n=1)
+    by_columns = [call for call in calls if {"cell_type", "n_counts"} & set(call)]
+    assert by_columns[0] == ["cell_type", "n_counts"]  # both in one pass, before either is read
+    assert "Fetching obs columns" in capsys.readouterr().err  # the progress bar
+
+    fetched = view.obs.localize()  # the rest of the columns of the root, the obs names included
+    assert set(fetched) == set(store.columns) - local_before - {"cell_type", "n_counts"}
+    capsys.readouterr()
+    assert dcdata.obs.localize() == []
+    assert "Fetching obs columns" not in capsys.readouterr().err  # no bar when there is nothing to fetch
 
 
 def test_dataset_without_obs_names_is_rejected(h5ad_paths, tmp_path, deltacells_kwargs):

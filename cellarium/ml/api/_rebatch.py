@@ -20,7 +20,7 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader, IterableDataset
 
 from cellarium.ml.api._view_collections import RamCollection, ViewCollection, unwrap_collection
-from cellarium.ml.core.datamodule import CellariumAnnDataDataModule
+from cellarium.ml.core.datamodule import CellariumAnnDataDataModule, make_dataloader
 from cellarium.ml.data import DistributedCollection, IterableDistributedAnnDataCollectionDataset
 from cellarium.ml.transforms.base import Stage
 from cellarium.ml.utilities.distributed import get_rank_and_num_replicas, get_worker_info
@@ -283,10 +283,10 @@ def make_loader(
     they do for any dataset; the batches are made from these in the main process by :class:`RebatchedDataset`, which
     does nothing else. The loader has the length (the number of batches) and the ``set_epoch`` that Lightning needs.
     """
-    inner = DataLoader(
+    inner = make_dataloader(
         dataset,
-        num_workers=num_workers,
         collate_fn=collate_fn,
+        num_workers=num_workers,
         prefetch_factor=prefetch_factor,
         persistent_workers=persistent_workers,
     )

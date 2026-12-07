@@ -2,15 +2,19 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import lightning.pytorch as pl
+import numpy as np
 import pytest
+import torch
 
 from cellarium.ml import CellariumAnnDataDataModule, CellariumModule
+from cellarium.ml.core import datamodule as datamodule_module
 from cellarium.ml.data import DistributedAnnDataCollection
 from cellarium.ml.transforms import Filter, Log1p, NormalizeTotal
 from cellarium.ml.utilities.core import train_val_split
-from cellarium.ml.utilities.data import AnnDataField, densify
+from cellarium.ml.utilities.data import AnnDataField, collate_fn, densify
 from tests.common import USE_CUDA, BoringModel, CrashingModel
 
 
@@ -274,3 +278,29 @@ def test_train_val_split(
     n_train_actual, n_val_actual = train_val_split(n_samples, train_size, val_size)
     assert n_train_actual == n_train_expected
     assert n_val_actual == n_val_expected
+
+
+def test_a_shared_value_is_sent_again_only_when_it_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(datamodule_module, "get_worker_info", lambda: SimpleNamespace(id=3))  # as in worker 3
+    gene_names = iter([np.array(["a", "b"]), np.array(["a", "b"]), np.array(["a", "c"]), np.array(["a", "c"])])
+    send = datamodule_module._SendSharedValuesOnce(lambda i: {"var_names_g": next(gene_names), "x_n": i})
+    sent = [send(i) for i in range(4)]
+    kinds = [type(batch["var_names_g"]) for batch in sent]
+    assert kinds == [datamodule_module._SentValue, datamodule_module._SameValue] * 2
+
+    received: dict = {}
+    batches = [datamodule_module._put_back_shared_values(batch, received) for batch in sent]
+    assert [list(batch["var_names_g"]) for batch in batches] == [["a", "b"]] * 2 + [["a", "c"]] * 2
+    assert [batch["x_n"] for batch in batches] == [0, 1, 2, 3]
+    with pytest.raises(RuntimeError, match="did not send"):
+        datamodule_module._put_back_shared_values(sent[1], {})  # a reference to a value never received
+
+
+def test_a_dataloader_with_workers_shares_tensors_by_file_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    strategies: list[str] = []
+    monkeypatch.setattr(torch.multiprocessing, "set_sharing_strategy", strategies.append)
+    dataset = torch.utils.data.TensorDataset(torch.zeros(1))
+    datamodule_module.make_dataloader(dataset, collate_fn=collate_fn)
+    assert strategies == []  # no workers: nothing is shared
+    datamodule_module.make_dataloader(dataset, collate_fn=collate_fn, num_workers=1)
+    assert strategies == ["file_system"]

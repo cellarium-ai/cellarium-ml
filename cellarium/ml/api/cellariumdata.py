@@ -14,7 +14,7 @@ import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Callable, Hashable, Iterator, Literal, Sequence
+from typing import Any, Callable, Iterator, Literal, Sequence
 
 import anndata
 import lightning.pytorch as pl
@@ -30,6 +30,7 @@ from lightning.fabric.utilities.cloud_io import _load as load_checkpoint_file
 from tqdm.auto import tqdm
 
 from cellarium.ml import CellariumAnnDataDataModule, CellariumModule
+from cellarium.ml.api import _sampling
 from cellarium.ml.api._cell_ids import CELL_ID_COLUMN
 from cellarium.ml.api._cell_order import warn_if_cells_are_grouped
 from cellarium.ml.api._datamodule_context import temporary_batch_keys
@@ -55,6 +56,7 @@ from cellarium.ml.api.utils import (
     validate_h5ad_obs_schemas,
     write_obs_parquet,
 )
+from cellarium.ml.core.datamodule import make_dataloader
 from cellarium.ml.data import (
     DistributedAnnDataCollection,
     DistributedCollection,
@@ -139,12 +141,14 @@ def _build_datamodule(
             "var_names_g": AnnDataField(attr="var_names", convert_fn=convert_fn)
             if var_key is None
             else AnnDataField(attr="var", key=var_key, convert_fn=convert_fn),
-            "obs_names_n": AnnDataField(attr="obs_names"),
             **{
                 batch_key: AnnDataField(attr="obs", key=col, convert_fn=fn)
                 for batch_key, (col, fn) in obs_columns.items()
             },
         },
+        # the names of the cells are for writing out predictions; for training they would be millions of strings sent
+        # from the dataloader workers for nothing
+        predict_batch_keys={"obs_names_n": AnnDataField(attr="obs_names")},
         batch_size=batch_size,
         shuffle=shuffle,
         train_size=train_size,
@@ -720,21 +724,23 @@ def _clean_up_after_interrupt(error: BaseException, module: CellariumModule, sig
     release_unused_memory()
 
 
-class FitCache(dict[Hashable, TrainedModule]):
-    """
-    The trained modules whose fitted statistics api functions can reuse, keyed by the recipe that produced each (see
-    :mod:`cellarium.ml.api._data_transforms`). Private to a :class:`CellariumData`, and separate from
-    ``cdata.trained_modules``, which holds the modules for users to look at.
-    """
+@contextmanager
+def _progress_bar(desc: str, unit: str) -> Iterator[Callable[[int, int], None]]:
+    """A callback ``(done, total)`` that shows the progress on a tqdm bar, made at its first call (so that nothing is
+    shown if there is nothing to do) and closed at the end of the context."""
+    bar: tqdm | None = None
 
-    def find(self, recipe: Any) -> TrainedModule | None:
-        """The trained module for ``recipe`` (preferring an exact match), or one that ``recipe.is_served_by``."""
-        if recipe in self:
-            return self[recipe]
-        for other, trained in self.items():
-            if recipe.is_served_by(other):
-                return trained
-        return None
+    def update(done: int, total: int) -> None:
+        nonlocal bar
+        if bar is None:
+            bar = tqdm(total=total, desc=desc, unit=unit)
+        bar.update(done - bar.n)
+
+    try:
+        yield update
+    finally:
+        if bar is not None:
+            bar.close()
 
 
 class LazyObs:
@@ -787,6 +793,12 @@ class LazyObs:
 
     def __len__(self) -> int:
         return self._get_dataset().count_rows()
+
+    def localize(self, columns: Sequence[str] | None = None) -> list[str]:
+        """Build the obs database from the h5ad files, if it is not built yet, so that the columns can be read; nothing
+        is fetched column by column (there is no column to return), as with :meth:`DeltaCellsLazyObs.localize`."""
+        self._get_dataset()
+        return []
 
     @property
     def columns(self) -> list[str]:
@@ -919,6 +931,17 @@ class DeltaCellsLazyObs:
     def __len__(self) -> int:
         return self._dadc.n_obs
 
+    def localize(self, columns: Sequence[str] | None = None) -> list[str]:
+        """
+        Fetch the ``columns`` (default: all, the obs names included) to the local cache of the dataset, if they are not
+        there yet, and return those that were fetched. A column is fetched the first time it is read anyway, but that
+        is a pass over the obs of all the tiles of the dataset for each column, while this is one pass for all of them.
+        The progress is shown on a progress bar.
+        """
+        columns = self._store.columns if columns is None else list(columns)
+        with _progress_bar("Fetching obs columns", unit="tile") as progress:
+            return self._store.localize(columns, progress=progress)
+
     @property
     def columns(self) -> list[str]:
         return [c for c in self._store.columns if c != self._NAMES]
@@ -1021,6 +1044,11 @@ class ViewLazyObs:
     def __len__(self) -> int:
         return len(self._positions)
 
+    def localize(self, columns: Sequence[str] | None = None) -> list[str]:
+        """Make the ``columns`` (default: all) of the root data local, in one pass (see
+        :meth:`DeltaCellsLazyObs.localize`), and return those that were fetched."""
+        return self._source.localize(columns)
+
     @property
     def columns(self) -> list[str]:
         return self._source.columns
@@ -1112,6 +1140,7 @@ def _clone_datamodule(
     clone = ShardChunkDataModule(
         dadc=dadc,
         batch_keys=dict(datamodule.batch_keys),
+        predict_batch_keys=dict(datamodule.predict_batch_keys),
         batch_size=datamodule.batch_size,
         iteration_strategy=datamodule.iteration_strategy,
         shuffle=datamodule.shuffle,
@@ -1157,6 +1186,12 @@ class _PositionedDataset(_PositionedMixin, IterableDistributedAnnDataCollectionD
 
 class _PositionedChunkDataset(_PositionedMixin, ShardChunkDataset):
     """The dataset of :meth:`CellariumData.predict_batches` for cells that are read a shard at a time."""
+
+
+def _keep_counts(batch: dict[str, Any]) -> dict[str, Any]:
+    """The batch with its counts, and their gene names, also as ``"counts_ng"`` and ``"counts_var_names_g"``, which
+    transforms leave as they are (see :meth:`CellariumData.predict_batches`)."""
+    return batch | {"counts_ng": batch["x_ng"], "counts_var_names_g": batch["var_names_g"]}
 
 
 def _device_of(module: torch.nn.Module) -> torch.device | None:
@@ -1316,7 +1351,6 @@ class CellariumData:
         self._obsm = ObsmMapping(n_obs=self._datamodule.dadc)
         self._obs_computed = ObsComputedMapping(n_obs=self._datamodule.dadc, owner=self)
         self._trained_modules = TrainedModulesMapping()
-        self._fit_cache = FitCache()
         self._hvg: pd.Series | None = None
         # the obsm entries that cml.tl.embed made, with the trained module and the array it made each from
         self._embedding_sources: dict[str, tuple[TrainedModule, Any]] = {}
@@ -1488,6 +1522,8 @@ class CellariumData:
         staging_dir: str | None = None,
         deltacells_kwargs: dict[str, Any] | None = None,
         filesystem: Any = None,
+        level: int = 9,
+        num_workers: int | None = None,
         **writer_kwargs: Any,
     ) -> "CellariumDataView":
         """
@@ -1497,10 +1533,12 @@ class CellariumData:
         reads what it needs.
 
         It is one pass over the shards that hold the cells (for a view of cells scattered over the data, a pass over all
-        of it), plus a look at a few tiles to sort the genes by total counts. The cells are written in their order in
-        the data (which is shuffled, if the data is) with all of their ``obs`` and the ``var``; the cells of the
-        original data are the same ones, so ``obs`` names are unchanged. ``X`` must hold integer counts from 0 to
-        2**31 - 1 (as deltacells requires), and if it does not nothing is written.
+        of it), plus a look at a few tiles to sort the genes by total counts. The tiles are read, compressed and
+        written by ``num_workers`` processes in parallel. Before that, the ``obs`` columns of a
+        deltacells dataset that are not in its local cache yet are fetched, all in one pass over its obs. The cells are
+        written in their order in the data (which is shuffled, if the data is) with all of their ``obs`` and the
+        ``var``; the cells of the original data are the same ones, so ``obs`` names are unchanged. ``X`` must hold
+        integer counts from 0 to 2**31 - 1 (as deltacells requires), and if it does not nothing is written.
 
         The dataset also stores the :attr:`cell_ids` of its cells, as the ``obs`` column ``cellarium_cell_id``. The
         returned view has the same cells (and root indices) as these, so ``update_from`` works between them, and
@@ -1522,7 +1560,11 @@ class CellariumData:
             deltacells_kwargs: Arguments for opening the new dataset, as for :class:`CellariumData` (by default those
                 this data was opened with, if it was read from a deltacells dataset).
             filesystem: An fsspec filesystem to upload with instead of ``gcsfs`` (for testing).
-            **writer_kwargs: Further arguments of :class:`deltacells.DatasetWriter`, for example ``level``.
+            level: The zstd level of the tiles: 9 makes files about 7% larger than deltacells' default of 19, which
+                takes about five times as long to compress (most of the time of writing, at that level).
+            num_workers: Worker processes that read, compress and write the tiles (default: the cores, limited so that
+                the tiles being written fit in about 70% of the available memory; 1 to do it all in this process).
+            **writer_kwargs: Further arguments of :class:`deltacells.DatasetWriter`, for example ``n_chunks``.
 
         Warns:
             UserWarning: Before anything is written, if the cells are grouped by a categorical ``obs`` column (as they
@@ -1530,6 +1572,7 @@ class CellariumData:
                 should be about as diverse as all the cells. This reads the categorical ``obs`` columns (one at a time,
                 not the counts). The cells are not shuffled here; shuffle them first, for example with ``annslicer``.
         """
+        self.obs.localize()  # every column is written: fetch those that are not local in one pass, not one per column
         warn_if_cells_are_grouped(self.obs, tile_size)
         write_collection_to_deltacells(
             self._datamodule.dadc,
@@ -1540,6 +1583,8 @@ class CellariumData:
             staging_dir=staging_dir,
             filesystem=filesystem,
             cell_ids=self.cell_ids.to_numpy(),
+            level=level,
+            num_workers=num_workers,
             **writer_kwargs,
         )
         collection = DistributedDeltaCellsCollection(uri, **{**self._deltacells_kwargs, **(deltacells_kwargs or {})})
@@ -1718,8 +1763,9 @@ class CellariumData:
         the files, or the deltacells dataset), what identifies its cells, ``obs_computed``, ``obsm``, ``hvg`` and
         ``trained_modules`` (each module as a Lightning checkpoint, with its training history). A view is saved with
         the data it was taken from (its :attr:`root`) and the positions of its cells in it; the ``obsm``,
-        ``obs_computed``, ``hvg`` and ``trained_modules`` of the root are not saved. The fitted statistics that api
-        functions reuse are not saved either, so the first call that needs them computes them again.
+        ``obs_computed``, ``hvg`` and ``trained_modules`` of the root are not saved. The statistics that api functions
+        fit and reuse (such as ``trained_modules["onepass_raw"]``) are trained modules, so they are saved and are
+        reused after :meth:`load`.
 
         The functions in ``obs_columns`` must be importable by name (defined at the top level of a module) to be saved.
 
@@ -1841,6 +1887,118 @@ class CellariumData:
         if len(positions) == 0:
             raise ValueError("The selection is empty: a view must contain at least one cell.")
         return CellariumDataView(self, positions)
+
+    def sample_per_group(
+        self, by: str | Sequence[str], n: int, seed: int = 0, *, dropna: bool = True
+    ) -> "CellariumDataView":
+        """
+        A :class:`CellariumDataView` of at most ``n`` cells, drawn at random, of each group of cells with the same
+        values in the columns ``by``; a group of at most ``n`` cells is kept whole. Only the combinations of values
+        that some cell has are groups (see :meth:`count_per_group` for their sizes).
+
+        Each cell has a random priority, a hash of its cell ID (see :attr:`cell_ids`) and ``seed``, and the ``n``
+        cells of lowest priority in each group are kept. So the same ``seed`` gives the same cells; the cells kept
+        with a smaller ``n`` are among those kept with a larger one; and a cell kept from this data that is also in a
+        view of it is kept from the view too, with the same ``by`` and ``seed``. The order of the cells does not
+        matter.
+
+        The columns are read one at a time as integer codes (the categories of a categorical column are not compared),
+        and nothing else is read: for 100M cells, it takes several GB of memory and seconds, plus the time it takes
+        to read the columns the first time (a deltacells dataset fetches them to its local cache).
+
+        Args:
+            by: The column, or columns, to group the cells by: ``obs`` columns or ``obs_computed`` entries.
+            n: The most cells to keep of each group.
+            seed: The random seed.
+            dropna: Whether to leave out the cells that have a missing value in any of the columns ``by``, as
+                :meth:`pandas.DataFrame.groupby` does. If ``False``, a missing value is a value of its own.
+
+        Raises:
+            KeyError: If a column is neither in ``obs`` nor in ``obs_computed``.
+            ValueError: If a column is in both, if ``n`` is not positive, or if no cell is left (``dropna``).
+        """
+        if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1:
+            raise ValueError(f"n must be a positive integer, got {n!r}.")
+        _, columns, positions = self._group_codes(by, dropna)
+        if len(positions) == 0:
+            raise ValueError("Every cell has a missing value in the columns by, so no cell is left: pass dropna=False.")
+        ids = _sampling.group_ids_of_columns(columns)
+        del columns
+        priorities = _sampling.cell_priorities(self.cell_ids.to_numpy()[positions], seed)
+        return CellariumDataView(self, positions[_sampling.lowest_per_group(ids, priorities, int(n))])
+
+    def count_per_group(self, by: str | Sequence[str], *, dropna: bool = True) -> pd.DataFrame:
+        """
+        The number of cells of each group of cells with the same values in the columns ``by``: a
+        :class:`pandas.DataFrame` with a column for each of ``by`` and the number of cells in ``"n_cells"``, a row for
+        each combination of values that some cell has, sorted by the values (missing values last). It is
+        ``obs.groupby(by, observed=True, dropna=dropna).size()``, without building the groups: the columns are read one
+        at a time as integer codes, so it takes a few GB of memory for 100M cells. A categorical column keeps only
+        the categories that some cell has.
+
+        Args:
+            by: The column, or columns, to group the cells by: ``obs`` columns or ``obs_computed`` entries.
+            dropna: Whether to leave out the cells that have a missing value in any of the columns ``by``. If
+                ``False``, a missing value is a value of its own.
+
+        Raises:
+            KeyError: If a column is neither in ``obs`` nor in ``obs_computed``.
+            ValueError: If a column is in both, or is called ``"n_cells"``.
+        """
+        names, columns, _ = self._group_codes(by, dropna)
+        if "n_cells" in names:
+            raise ValueError("A column called 'n_cells' cannot be counted by: the counts go in a column of that name.")
+        ids = _sampling.group_ids_of_columns(columns)
+        first = _sampling.first_cells(ids)
+        firsts = [codes[first] for codes, _ in columns]
+        # sorted by the codes of the columns, the first column first, with a missing value (-1) after all the others
+        order = np.lexsort([np.where(codes < 0, np.iinfo(np.int64).max, codes) for codes in reversed(firsts)])
+        counts = pd.DataFrame(
+            {
+                name: _sampling.values_of(codes[order], labels)
+                for name, codes, (_, labels) in zip(names, firsts, columns)
+            }
+        )
+        counts["n_cells"] = np.bincount(ids, minlength=len(first))[order]
+        return counts
+
+    def _group_codes(
+        self, by: str | Sequence[str], dropna: bool
+    ) -> tuple[list[str], list[tuple[np.ndarray, Any]], np.ndarray]:
+        """
+        The columns ``by`` (``obs`` columns or ``obs_computed`` entries) as codes (see
+        :func:`~cellarium.ml.api._sampling.column_codes`) for the cells at the returned positions: all the cells, or
+        with ``dropna`` those without a missing value in any of the columns.
+        """
+        names = [by] if isinstance(by, str) else list(by)
+        if not names:
+            raise ValueError("Group the cells by at least one column.")
+        if len(set(names)) != len(names):
+            raise ValueError(f"The columns to group by are repeated: {names}.")
+        obs_columns = set(self.obs.columns)
+        self.obs.localize([name for name in names if name in obs_columns])  # in one pass, not one for each column
+        columns = []
+        for name in names:
+            if name in obs_columns and name in self.obs_computed:
+                raise ValueError(f"'{name}' is both an obs column and an obs_computed entry, so it is ambiguous.")
+            if name in obs_columns:
+                values = self.obs[name]
+            elif name in self.obs_computed:
+                values = _per_cell_series(self.obs_computed[name], self.n_obs, f"obs_computed['{name}']")
+            else:
+                raise KeyError(
+                    f"'{name}' is neither an obs column nor an obs_computed entry. obs columns: {sorted(obs_columns)}; "
+                    f"obs_computed: {list(self.obs_computed)}."
+                )
+            columns.append(_sampling.column_codes(values))
+            del values
+        positions = np.arange(self.n_obs, dtype=np.int64)
+        if dropna:
+            present = np.logical_and.reduce([codes >= 0 for codes, _ in columns])
+            if not present.all():
+                positions = positions[present]
+                columns = [(codes[present], labels) for codes, labels in columns]
+        return names, columns, positions
 
     @property
     def cell_ids(self) -> pd.Index:
@@ -2049,10 +2207,11 @@ class CellariumData:
         if batch_keys is None:
             used, _ = _data_fields_used(module)
             trained_with = (checkpoint.get("datamodule_hyper_parameters") or {}).get("batch_keys") or {}
+            provided = self._datamodule.batch_keys_of("predict")
             batch_keys = {
                 name: field
                 for name, field in trained_with.items()
-                if isinstance(field, AnnDataField) and name not in self._datamodule.batch_keys and name in used
+                if isinstance(field, AnnDataField) and name not in provided and name in used
             }
             for name, absent in self._absent_obs_columns(batch_keys).items():
                 raise ValueError(
@@ -2117,12 +2276,13 @@ class CellariumData:
             )
         trained = self._trained_modules[key]
         _, required = _data_fields_used(trained.module)
-        missing = sorted(required - set(self._datamodule.batch_keys) - set(trained.batch_keys))
+        provided = self._datamodule.batch_keys_of("predict")  # the module is used to predict
+        missing = sorted(required - set(provided) - set(trained.batch_keys))
         if missing:
             source = trained.config.get("source")
             raise ValueError(
                 f"The module '{key}' needs the data fields {missing}, which cdata.datamodule does not provide "
-                f"(it provides {sorted(self._datamodule.batch_keys)}) and the batch_keys of the module do not include. "
+                f"(it provides {sorted(provided)}) and the batch_keys of the module do not include. "
                 "Load the module again, saying where to find them in the data, for example "
                 f"cdata.load_module_from_ckpt({'path' if source is None else repr(source)}, '{key}', "
                 f"batch_keys={{{', '.join(f'{name!r}: AnnDataField(attr=..., key=...)' for name in missing)}}}), "
@@ -2149,6 +2309,7 @@ class CellariumData:
         device: str | torch.device | None = None,
         batch_size: int | None = None,
         desc: str = "Reading cells",
+        keep_counts: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """
         Iterate over batches of all the cells (and no others, once each), for passes that compute something from
@@ -2158,9 +2319,9 @@ class CellariumData:
         cover exactly the cells of this data, in an order that is not the order of the cells (the data is read
         efficiently, by dataloader workers each reading a contiguous stretch), so every batch carries the positions of
         its cells as ``batch["row_indices_n"]`` (a tensor of positions in this data, i.e. in ``obs``) for putting
-        per-cell results in their place. The batch has the fields of ``datamodule.batch_keys``, which include
-        ``"x_ng"``, ``"var_names_g"`` and ``"obs_names_n"``, and the iteration raises a ``RuntimeError`` at the end if
-        it did not cover all the cells.
+        per-cell results in their place. The batch has the fields of ``datamodule.batch_keys`` and
+        ``datamodule.predict_batch_keys``, which include ``"x_ng"``, ``"var_names_g"`` and ``"obs_names_n"``, and the
+        iteration raises a ``RuntimeError`` at the end if it did not cover all the cells.
 
         With a ``module``, each batch is what the model of the module would see: the module's ``cpu_transforms`` are
         applied by the dataloader workers (as in training), and the rest of its ``transforms`` (those of
@@ -2183,6 +2344,9 @@ class CellariumData:
                 they are (the cpu).
             batch_size: The number of cells per batch (up to), by default that of the datamodule.
             desc: The label of the progress bar.
+            keep_counts: Whether the batches also have the counts as they are read (of all the genes, sparse, before
+                any transform), as ``"counts_ng"``, with their gene names as ``"counts_var_names_g"``, for passes that
+                need both what the model sees and the counts. They are kept by the dataloader workers.
 
         Yields:
             The batches, as dictionaries.
@@ -2193,6 +2357,8 @@ class CellariumData:
         n_obs = self.n_obs
 
         collate_fn: Callable = datamodule.collate_fn
+        if keep_counts:
+            collate_fn = FunctionComposer(first_applied=collate_fn, second_applied=_keep_counts)
         if module is not None:
             module.configure_model()  # idempotent; makes the transforms accessible
             if len(module.cpu_transforms) > 0:
@@ -2207,7 +2373,7 @@ class CellariumData:
         dataset_class = _PositionedChunkDataset if by_shard else _PositionedDataset
         dataset = dataset_class(
             dadc=datamodule.dadc,
-            batch_keys=dict(datamodule.batch_keys),
+            batch_keys=datamodule.batch_keys_of("predict"),
             batch_size=batch_size,
             iteration_strategy="cache_efficient",
             shuffle=False,
@@ -2226,7 +2392,7 @@ class CellariumData:
         loader = (
             make_loader(dataset, **loader_arguments)
             if isinstance(dataset, ShardChunkDataset)
-            else torch.utils.data.DataLoader(dataset, **loader_arguments)
+            else make_dataloader(dataset, **loader_arguments)
         )
 
         target = None if device is None else torch.device(device)
@@ -2309,11 +2475,12 @@ class CellariumDataView(CellariumData):
     converted and passed on to the model.
 
     A view has its own, view-sized ``obs`` (reading from the root's), ``obsm``, ``obs_computed``, ``hvg``,
-    ``trained_modules`` and fitted-statistics cache, so models trained on a view do not touch the parent's. ``obsm``
-    and ``obs_computed`` start as copies of the parent's, restricted to the cells of the view; the rest starts empty
-    (the parent's HVGs and trained modules were fit to other cells). To use a module trained on the parent anyway,
-    assign it explicitly: ``view.trained_modules["scvi"] = parent.trained_modules["scvi"]``. The datamodule has the
-    settings that the parent's had when the view was made.
+    and ``trained_modules`` (the statistics that api functions fit included), so models trained on a view do not
+    touch the parent's. ``obsm`` and ``obs_computed`` start as copies of the parent's, restricted to the cells of
+    the view; the rest starts empty (the parent's HVGs and trained modules were fit to other cells). To use a module
+    trained on the parent anyway, assign it explicitly:
+    ``view.trained_modules["scvi"] = parent.trained_modules["scvi"]``. The datamodule has the settings that the
+    parent's had when the view was made.
 
     Attributes:
         parent: The data this view was taken from.

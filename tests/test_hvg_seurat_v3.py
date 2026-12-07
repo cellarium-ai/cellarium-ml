@@ -6,15 +6,16 @@ from typing import Literal
 
 import lightning.pytorch as pl
 import numpy as np
+import pandas as pd
 import pytest
 import scipy.sparse
 import torch
 
 from cellarium.ml import CellariumModule
 from cellarium.ml.cli import main
-from cellarium.ml.models import HVGSeuratV3
+from cellarium.ml.models import HVGSeuratV3, OnePassMeanVarStd
 from cellarium.ml.models.hvg_seurat_v3 import _fit_loess_with_jitter
-from cellarium.ml.utilities.data import collate_fn
+from cellarium.ml.utilities.data import collate_fn, to_torch_sparse_coo, to_torch_sparse_csr
 
 N_TOP_GENES = 200
 jaccard_threshold = 1.0  # exact match
@@ -77,8 +78,9 @@ def _run_model(
     flavor: Literal["seurat_v3", "seurat_v3_paper"] = "seurat_v3",
     accelerator: str = "cpu",
     accumulator_dtype: Literal["float32", "float64"] = "float64",
+    onepass: OnePassMeanVarStd | None = None,
 ) -> HVGSeuratV3:
-    """Instantiate, fit (2 epochs), and return the HVGSeuratV3 model."""
+    """Instantiate, fit (2 epochs, or 1 with ``onepass``), and return the HVGSeuratV3 model."""
     model = HVGSeuratV3(
         var_names_g=var_names,
         n_top_genes=n_top_genes,
@@ -87,28 +89,41 @@ def _run_model(
         flavor=flavor,
         output_path=output_path,
         accumulator_dtype=accumulator_dtype,
+        onepass=onepass,
     )
-    module = CellariumModule(model=model)
+    _fit(model, _loader(x, var_names, batch_idx, batch_key, batch_size), accelerator, max_epochs=2)
+    return model
 
+
+def _loader(
+    x: np.ndarray, var_names: np.ndarray, batch_idx: np.ndarray | None, batch_key: str | None, batch_size: int = 512
+) -> torch.utils.data.DataLoader:
     dataset = _HVGDataset(x, var_names, batch_idx=batch_idx, batch_key=batch_key)
-    loader = torch.utils.data.DataLoader(
-        dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        collate_fn=collate_fn,
-    )
+    return torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
 
+
+def _fit(model, loader, accelerator: str = "cpu", max_epochs: int = 1, default_root_dir=None) -> CellariumModule:
+    module = CellariumModule(model=model)
     trainer = pl.Trainer(
         accelerator=accelerator,
         devices=1,
-        max_epochs=2,
+        max_epochs=max_epochs,
         enable_progress_bar=False,
         enable_model_summary=False,
         logger=False,
-        enable_checkpointing=False,
+        enable_checkpointing=default_root_dir is not None,
+        default_root_dir=default_root_dir,
     )
     trainer.fit(module, train_dataloaders=loader)
-    return model
+    return module
+
+
+def _fit_onepass(x: np.ndarray, var_names: np.ndarray, batch_idx: np.ndarray | None, n_batch: int, **kwargs):
+    """A OnePassMeanVarStd of the raw counts, with batches if ``batch_idx`` is given."""
+    onepass = OnePassMeanVarStd(var_names_g=var_names, n_batch=n_batch, output_path=None)
+    batch_key = None if batch_idx is None else "batch_index_n"
+    module = _fit(onepass, _loader(x, var_names, batch_idx, batch_key, batch_size=64), **kwargs)
+    return onepass, module
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +175,7 @@ def test_hvg_seurat_v3_sort_order():
     nv_b0 = [100.0, 90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0]  # g0..g7 in batch 0
     nv_b1 = [60.0, 70.0, 50.0, 40.0, 100.0, 90.0, 80.0, 30.0]  # g0..g7 in batch 1
 
-    model.x_size_b = torch.full((2,), N)
+    model.onepass.x_size_b = torch.full((2,), N)
     model.reg_std_bg = torch.ones(2, n_genes)
     model.clipped_sq_dev_sum_bg = torch.stack(
         [
@@ -236,7 +251,7 @@ def test_hvg_seurat_v3_flavor_sort_order(flavor, expected_hvg, excluded_hvg):
     nv_b1 = [80.0, 90.0, 100.0, 70.0]  # batch 1 ordering: gene_2>gene_1>gene_0>gene_3
     nv_b2 = [80.0, 90.0, 70.0, 100.0]  # batch 2 ordering: gene_3>gene_1>gene_0>gene_2
 
-    model.x_size_b = torch.full((3,), N)
+    model.onepass.x_size_b = torch.full((3,), N)
     model.reg_std_bg = torch.ones(3, n_genes)
     model.clipped_sq_dev_sum_bg = torch.stack(
         [
@@ -274,14 +289,14 @@ def test_hvg_seurat_v3_invalid_batch_clip_not_zero():
     gene_names = np.array([f"gene_{i}" for i in range(n_genes)])
     model = HVGSeuratV3(var_names_g=gene_names, n_top_genes=5, n_batch=2)
 
-    model.x_size_b = torch.tensor([N, 1])  # batch 1 has N=1 → invalid
+    model.onepass.x_size_b = torch.tensor([N, 1])  # batch 1 has N=1 → invalid
 
     # Give batch 0 genes with varied means so LOESS can fit (overdispersed model):
     # mean_j = (j+1)*0.5, var_j = mean_j * 2
     means = torch.arange(1, n_genes + 1, dtype=torch.float32) * 0.5
     vars_ = means * 2.0
-    model.x_sums_bg[0] = means * N
-    model.x_squared_sums_bg[0] = (vars_ + means**2) * N
+    model.onepass.x_mean_bg[0] = means
+    model.onepass.x_m2_bg[0] = vars_ * (N - 1)
 
     model._compute_clip_val()
 
@@ -337,7 +352,7 @@ def test_hvg_seurat_v3_invalid_batch_excluded_from_ranking():
     gene_names = np.array([f"gene_{i}" for i in range(n_genes)])
     model = HVGSeuratV3(var_names_g=gene_names, n_top_genes=n_top, n_batch=2, flavor="seurat_v3")
 
-    model.x_size_b = torch.tensor([N, 1])  # batch 1 invalid
+    model.onepass.x_size_b = torch.tensor([N, 1])  # batch 1 invalid
     model.reg_std_bg = torch.ones(2, n_genes)
     # Give batch 0 distinct norm_vars; batch 1 buffers stay zero (N=1, skipped)
     nv_b0 = [100.0, 90.0, 80.0, 70.0, 60.0, 50.0]
@@ -391,8 +406,8 @@ def test_hvg_seurat_v3_float32_accumulators_match_float64(tmp_path):
         for dtype in dtypes
     }
     model32, model64 = models["float32"], models["float64"]
-    assert model32.x_sums_bg.dtype == torch.float32
-    assert model64.x_sums_bg.dtype == torch.float64
+    assert model32.onepass.x_mean_bg.dtype == torch.float32
+    assert model64.onepass.x_mean_bg.dtype == torch.float64
 
     # the intermediate statistics
     torch.testing.assert_close(model32.mean_bg.double(), model64.mean_bg, rtol=1e-5, atol=0)
@@ -408,7 +423,7 @@ def test_hvg_seurat_v3_float32_accumulators_match_float64(tmp_path):
 
 
 def test_hvg_seurat_v3_mean_is_exact_with_large_means_and_float32():
-    """The mean (shift + mean of the shifted counts) is accurate even when the counts are large."""
+    """The mean (the minibatch means, merged) is accurate even when the counts are large."""
     x, _ = _counts_with_large_means(n_batch=1, n_cells=4000)
     var_names = np.array([f"gene_{i}" for i in range(x.shape[1])])
     model = HVGSeuratV3(var_names_g=var_names, n_top_genes=10, accumulator_dtype="float32", output_path=None)
@@ -418,48 +433,132 @@ def test_hvg_seurat_v3_mean_is_exact_with_large_means_and_float32():
     np.testing.assert_allclose(model.mean_bg[0].numpy(), x.astype(np.float64).mean(0), rtol=1e-6)
 
 
-def test_hvg_seurat_v3_shifts_are_set_per_batch_when_a_batch_first_appears():
-    n_genes = 4
-    var_names = np.array([f"gene_{i}" for i in range(n_genes)])
-    model = HVGSeuratV3(var_names_g=var_names, n_top_genes=2, n_batch=3, use_batch_key=True, output_path=None)
+def _assert_same_hvg(model: HVGSeuratV3, expected: HVGSeuratV3, n_top_genes: int = 50) -> None:
+    """The statistics between the epochs, and the result, are those of ``expected`` (to the rounding of float64)."""
+    for name in ("mean_bg", "reg_std_bg", "clip_val_bg", "clipped_sq_dev_sum_bg"):
+        torch.testing.assert_close(getattr(model, name), getattr(expected, name), rtol=1e-9, atol=0)
+    assert model.hvg_dfs is not None and expected.hvg_dfs is not None
+    df, expected_df = model.hvg_dfs[n_top_genes], expected.hvg_dfs[n_top_genes]
+    pd.testing.assert_frame_equal(df, expected_df, rtol=1e-9)
 
-    def step(x: np.ndarray, batch: list[int]) -> None:
-        model(
-            x_ng=torch.tensor(x, dtype=torch.float32),
-            var_names_g=var_names,
-            batch_index_n=torch.tensor(batch),
-        )
 
-    # batches 0 and 1 are in the first step, batch 2 is not
-    step(np.array([[1, 2, 3, 4], [3, 4, 5, 6], [10, 10, 10, 10]]), [0, 0, 1])
-    assert model.x_shift_set_b.tolist() == [True, True, False]
-    assert not model._shifts_complete
-    torch.testing.assert_close(model.x_shift_bg[0].float(), torch.tensor([2.0, 3.0, 4.0, 5.0]))
-    torch.testing.assert_close(model.x_shift_bg[1].float(), torch.tensor([10.0, 10.0, 10.0, 10.0]))
+def _sparse_loader(
+    x: np.ndarray, var_names: np.ndarray, batch_idx: np.ndarray | None, layout: str, batch_size: int = 64
+) -> torch.utils.data.DataLoader:
+    """Minibatches of ``x`` as the sparse CSR or COO tensors that a dataloader sends."""
+    to_sparse = to_torch_sparse_csr if layout == "csr" else to_torch_sparse_coo
+    batches = []
+    for start in range(0, len(x), batch_size):
+        rows = slice(start, start + batch_size)
+        batch = {"x_ng": to_sparse(scipy.sparse.csr_matrix(x[rows])), "var_names_g": var_names}
+        if batch_idx is not None:
+            batch["batch_index_n"] = torch.from_numpy(batch_idx[rows])
+        batches.append(batch)
+    return torch.utils.data.DataLoader(batches, batch_size=None)  # type: ignore[arg-type]
 
-    # batch 2 appears in the second step, and the shifts of 0 and 1 stay as they were
-    step(np.array([[100, 200, 300, 400], [20, 20, 20, 20], [50, 60, 70, 80]]), [2, 1, 2])
-    assert model.x_shift_set_b.tolist() == [True, True, True]
-    assert model._shifts_complete
-    torch.testing.assert_close(model.x_shift_bg[2].float(), torch.tensor([75.0, 130.0, 185.0, 240.0]))  # type: ignore[unreachable]
-    torch.testing.assert_close(model.x_shift_bg[1].float(), torch.tensor([10.0, 10.0, 10.0, 10.0]))
-    assert model.x_size_b.tolist() == [2, 2, 2]
 
-    # whatever the shifts, the mean is the mean of the counts of the batch
-    mean_bg = model.x_shift_bg + model.x_sums_bg / model.x_size_b.unsqueeze(1)
-    torch.testing.assert_close(mean_bg[0].float(), torch.tensor([2.0, 3.0, 4.0, 5.0]))
-    torch.testing.assert_close(mean_bg[1].float(), torch.tensor([15.0, 15.0, 15.0, 15.0]))
-    torch.testing.assert_close(mean_bg[2].float(), torch.tensor([75.0, 130.0, 185.0, 240.0]))
+@pytest.mark.parametrize("layout", ["csr", "coo"])
+@pytest.mark.parametrize("batched", [False, True], ids=["no_batch", "with_batch"])
+def test_hvg_seurat_v3_sparse_counts_match_dense(tmp_path, layout, batched):
+    """Both epochs sum over the stored entries of sparse counts, and add the zeros: the result is that of dense."""
+    x, batch_idx = _counts_with_large_means(n_cells=2000)
+    assert (x == 0).mean() > 0.15  # the low-mean genes are mostly zeros
+    var_names = np.array([f"gene_{i}" for i in range(x.shape[1])])
+    n_batch, batches = (3, batch_idx) if batched else (1, None)
+    batch_key = "batch_index_n" if batched else None
+
+    dense = _run_model(
+        x=x,
+        var_names=var_names,
+        n_batch=n_batch,
+        batch_idx=batches,
+        batch_key=batch_key,
+        output_path=str(tmp_path / "dense.csv"),
+        n_top_genes=50,
+        batch_size=64,
+    )
+    sparse = HVGSeuratV3(
+        var_names_g=var_names,
+        n_top_genes=50,
+        n_batch=n_batch,
+        use_batch_key=batched,
+        output_path=str(tmp_path / "sparse.csv"),
+    )
+    _fit(sparse, _sparse_loader(x, var_names, batches, layout), max_epochs=2)
+    _assert_same_hvg(sparse, dense)
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["no_batch", "with_batch"])
+def test_hvg_seurat_v3_given_onepass_skips_epoch_0_and_matches_two_epochs(tmp_path, batched):
+    x, batch_idx = _counts_with_large_means()
+    var_names = np.array([f"gene_{i}" for i in range(x.shape[1])])
+    n_batch, batches = (3, batch_idx) if batched else (1, None)
+    batch_key = "batch_index_n" if batched else None
+    kwargs = dict(x=x, var_names=var_names, n_batch=n_batch, batch_idx=batches, batch_key=batch_key, n_top_genes=50)
+
+    two_epochs = _run_model(**kwargs, output_path=str(tmp_path / "two.csv"), batch_size=64)  # type: ignore[arg-type]
+    onepass, _ = _fit_onepass(x, var_names, batches, n_batch)
+    seeded = _run_model(**kwargs, output_path=str(tmp_path / "one.csv"), batch_size=64, onepass=onepass)  # type: ignore[arg-type]
+
+    # one epoch: the statistics are those given, not added to
+    assert seeded._phase == 1
+    assert seeded.onepass.x_size_b.sum().item() == len(x)
+    _assert_same_hvg(seeded, two_epochs)
+
+
+def test_hvg_seurat_v3_without_batches_pools_the_batches_of_a_given_onepass(tmp_path):
+    x, batch_idx = _counts_with_large_means()
+    var_names = np.array([f"gene_{i}" for i in range(x.shape[1])])
+    kwargs = dict(x=x, var_names=var_names, n_batch=1, batch_idx=None, batch_key=None, n_top_genes=50, batch_size=64)
+
+    two_epochs = _run_model(**kwargs, output_path=str(tmp_path / "two.csv"))  # type: ignore[arg-type]
+    batched_onepass, _ = _fit_onepass(x, var_names, batch_idx, n_batch=3)
+    seeded = _run_model(**kwargs, output_path=str(tmp_path / "one.csv"), onepass=batched_onepass)  # type: ignore[arg-type]
+
+    _assert_same_hvg(seeded, two_epochs)
+
+
+def test_hvg_seurat_v3_with_a_onepass_checkpoint_matches_one_given_in_memory(tmp_path):
+    """Built on the meta device as the command line builds it, and trained with its max_epochs=2."""
+    x, batch_idx = _counts_with_large_means()
+    var_names = np.array([f"gene_{i}" for i in range(x.shape[1])])
+    onepass, _ = _fit_onepass(x, var_names, batch_idx, n_batch=3, default_root_dir=tmp_path / "onepass")
+    (checkpoint,) = (tmp_path / "onepass").rglob("*.ckpt")
+    loader = _loader(x, var_names, batch_idx, "batch_index_n", batch_size=64)
+    kwargs = dict(var_names_g=var_names, n_top_genes=50, n_batch=3, use_batch_key=True, output_path=None)
+
+    with torch.device("meta"):
+        from_checkpoint = HVGSeuratV3(**kwargs, onepass_checkpoint=str(checkpoint))  # type: ignore[arg-type]
+    from_checkpoint_module = _fit(from_checkpoint, loader, max_epochs=2)
+    in_memory_module = _fit(HVGSeuratV3(**kwargs, onepass=onepass), loader)  # type: ignore[arg-type]
+
+    model, expected = from_checkpoint_module.model, in_memory_module.model
+    assert isinstance(model, HVGSeuratV3) and isinstance(expected, HVGSeuratV3)
+    assert model.onepass.x_size_b.sum().item() == len(x)  # one epoch: the statistics read are not added to
+    _assert_same_hvg(model, expected)
+
+
+def test_hvg_seurat_v3_rejects_onepass_statistics_it_can_not_use():
+    var_names = np.array(["a", "b", "c"])
+    onepass = OnePassMeanVarStd(var_names_g=var_names, n_batch=3, output_path=None)
+    with pytest.raises(ValueError, match="not both"):
+        HVGSeuratV3(var_names_g=var_names, n_top_genes=1, onepass=onepass, onepass_checkpoint="x.ckpt")
+    with pytest.raises(ValueError, match="numbers of batches"):
+        HVGSeuratV3(var_names_g=var_names, n_top_genes=1, n_batch=2, use_batch_key=True, onepass=onepass)
+    with pytest.raises(ValueError, match="var_names_g"):  # other genes
+        HVGSeuratV3(var_names_g=np.array(["a", "b", "d"]), n_top_genes=1, onepass=onepass)
+    with pytest.raises(ValueError, match="onepass_checkpoint instead"), torch.device("meta"):
+        HVGSeuratV3(var_names_g=var_names, n_top_genes=1, onepass=onepass)
 
 
 def test_hvg_seurat_v3_cell_count_is_exact_beyond_float32_integers():
     """A float32 count would stay at 2**24 when 1 is added to it."""
     var_names = np.array(["a", "b"])
     model = HVGSeuratV3(var_names_g=var_names, n_top_genes=1, output_path=None)
-    assert model.x_size_b.dtype == torch.int64
-    model.x_size_b[0] = 2**24
+    assert model.onepass.x_size_b.dtype == torch.int64
+    model.onepass.x_size_b[0] = 2**24
     model(x_ng=torch.ones(3, 2), var_names_g=var_names)
-    assert model.x_size_b[0].item() == 2**24 + 3
+    assert model.onepass.x_size_b[0].item() == 2**24 + 3
 
 
 def test_hvg_seurat_v3_rejects_an_unknown_accumulator_dtype():

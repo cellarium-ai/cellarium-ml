@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 import scipy.sparse
 import torch
+from torch.utils.data import DataLoader
 
 # These tests start DataLoader worker processes and Lightning trainers; running them in parallel under pytest-xdist
 # can exhaust the memory of a laptop. Under xdist (workers have PYTEST_XDIST_WORKER set) the module is skipped:
@@ -443,6 +444,56 @@ def test_train_val_split(dadc: DistributedDeltaCellsCollection):
     val = [int(v) for batch in dm.val_dataloader() for v in batch["x_ng"]]
     assert sorted(train + val) == list(range(dadc.n_obs)) and not set(train) & set(val)
     assert len(train) == dm.n_train and len(val) == dm.n_val
+
+
+def test_workers_send_the_gene_names_once_and_the_batches_are_unchanged(dadc: DistributedDeltaCellsCollection):
+    batch_keys = {
+        "x_ng": AnnDataField("X", convert_fn=densify),
+        "var_names_g": AnnDataField("var_names"),
+        "obs_names_n": AnnDataField("obs_names"),
+    }
+
+    def two_epochs(num_workers: int) -> tuple[list[tuple[str, float]], list[list[str]], DataLoader]:
+        dm = make_datamodule(
+            dadc, batch_keys=batch_keys, batch_size=2, num_workers=num_workers, persistent_workers=num_workers > 0
+        )
+        dm.prepare_data()
+        dm.setup("fit")
+        loader = dm.train_dataloader()
+        batches = [batch for _ in range(2) for batch in loader]
+        cells = sorted((name, float(x)) for b in batches for name, x in zip(b["obs_names_n"], b["x_ng"].ravel()))
+        return cells, [list(b["var_names_g"]) for b in batches], loader
+
+    cells, var_names, _ = two_epochs(0)
+    cells_by_workers, var_names_by_workers, loader = two_epochs(2)
+    assert cells_by_workers == cells
+    assert var_names_by_workers == var_names == [["gene0"]] * len(var_names)
+    # each (persistent) worker sent the gene names whole once, in the first epoch, and referred to them afterwards
+    received = getattr(loader, "_received")
+    assert {key: sent.version for key, sent in received.items()} == {(0, "var_names_g"): 0, (1, "var_names_g"): 0}
+
+
+def test_an_iteration_left_before_its_end_loses_no_gene_names(dadc: DistributedDeltaCellsCollection):
+    batch_keys = {"x_ng": AnnDataField("X", convert_fn=densify), "var_names_g": AnnDataField("var_names")}
+    dm = make_datamodule(dadc, batch_keys=batch_keys, batch_size=1, num_workers=2, persistent_workers=True)
+    dm.setup("fit")
+    loader = dm.train_dataloader()
+    # the first batch is worker 0's; worker 1's first batch, which has the gene names whole, is made but not taken
+    next(iter(loader))
+    batches = list(loader)
+    assert sorted(float(batch["x_ng"]) for batch in batches) == [float(i) for i in range(dadc.n_obs)]
+    assert all(list(batch["var_names_g"]) == ["gene0"] for batch in batches)
+
+
+def test_predict_batch_keys_are_read_only_for_prediction(dadc: DistributedDeltaCellsCollection):
+    dm = make_datamodule(dadc, batch_size=4, predict_batch_keys={"obs_names_n": AnnDataField("obs_names")})
+    dm.prepare_data()  # makes the column local for prediction, before any worker reads it
+    assert "obs_names" in dadc.dataset.obs.localized_columns()
+    dm.setup("fit")
+    dm.setup("predict")
+    assert not any("obs_names_n" in batch for batch in dm.train_dataloader())
+    names = [name for batch in dm.predict_dataloader() for name in batch["obs_names_n"]]
+    assert sorted(names) == sorted(f"cell{i}" for i in range(dadc.n_obs))
 
 
 # (iteration_strategy, shuffle, num_workers, batch_size, resume_step): few cases, trainers are heavy

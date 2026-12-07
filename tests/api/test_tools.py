@@ -17,6 +17,7 @@ import torch
 
 from cellarium.ml import CellariumModule
 from cellarium.ml.api import CellariumData, cellariumdata
+from cellarium.ml.api._data_transforms import OnePassRecipe
 from cellarium.ml.api.cellariumdata import TrainingInterrupted, _ends_an_interrupted_fit
 from cellarium.ml.api.preprocessing import highly_variable_genes
 from cellarium.ml.api.tools import geometric_sketch, pca, scvi
@@ -27,7 +28,10 @@ from cellarium.ml.utilities.data import to_torch_sparse_csr
 
 @pytest.fixture
 def hvg_computed(cdata):
-    """Runs the seurat HVG on `cdata`: sets `cdata.hvg` and registers the onepass module as "onepass"."""
+    """
+    Runs the seurat HVG on `cdata`: sets `cdata.hvg` and registers the onepass module as "onepass_norm1e4" (and the
+    other default statistics, which the same pass computes).
+    """
     highly_variable_genes(cdata, n_top_genes=10, flavor="seurat", accelerator="cpu")
 
 
@@ -70,33 +74,28 @@ def test_pca_registers_trained_module(cdata, hvg_computed):
     assert "n_components=3" in repr(cdata)
 
     pca(cdata, n_components=3, accelerator="cpu", key_added="other_pca")
-    assert {"onepass", "pca", "other_pca"} == set(cdata.trained_modules)
+    assert {"pca", "other_pca"} | DEFAULT_STATISTICS == set(cdata.trained_modules)
+
+
+DEFAULT_STATISTICS = {"onepass_raw", "onepass_norm1e4", "onepass_norm1e4_log1p"}
 
 
 def test_pca_statistics_do_not_replace_the_hvg_onepass(cdata, hvg_computed):
-    onepass = cdata.trained_modules["onepass"]
+    onepass = cdata.trained_modules["onepass_norm1e4"]
 
     pca(cdata, n_components=3, zscore=True, accelerator="cpu")
 
-    assert cdata.trained_modules["onepass"] is onepass
-    assert onepass.config["log1p"] is False
-    assert set(cdata.trained_modules) == {"onepass", "pca"}
+    assert cdata.trained_modules["onepass_norm1e4"] is onepass
+    assert onepass.config["recipe"].log1p is False
+    assert set(cdata.trained_modules) == {"pca"} | DEFAULT_STATISTICS
 
 
-def test_pca_reuses_the_zscore_statistics(cdata, hvg_computed, fits):
-    n_fits_by_hvg = len(fits)
-
+def test_pca_reuses_the_zscore_statistics(cdata, fits):
     pca(cdata, n_components=3, accelerator="cpu")
     pca(cdata, n_components=2, accelerator="cpu", key_added="other_pca")  # another n_components: same statistics
 
-    assert len(fits) == n_fits_by_hvg + 1
-    assert fits[-1] == {
-        "target_count": 10_000,
-        "eps": 1e-6,
-        "log1p": True,
-        "batch_key": None,
-        "normalize_total": True,
-    }
+    assert len(fits) == 1
+    assert fits[0][0] == OnePassRecipe(log1p=True)
 
 
 def test_pca_without_zscore_fits_no_statistics(cdata, hvg_computed, fits):
@@ -107,13 +106,18 @@ def test_pca_without_zscore_fits_no_statistics(cdata, hvg_computed, fits):
     assert len(fits) == n_fits_by_hvg
 
 
-def test_pca_hvg_onepass_cannot_be_used_for_the_zscore(cdata, fits):
-    """The HVG statistics are of the normalized counts; the z-score needs those of the log1p transformed ones."""
+def test_pca_after_hvg_reads_the_data_only_for_the_pca(cdata, fits):
+    """
+    The HVG statistics are of the normalized counts and the z-score needs those of the log1p transformed ones: the
+    pass of the HVG computes both.
+    """
     highly_variable_genes(cdata, n_top_genes=10, flavor="seurat", accelerator="cpu")
 
     pca(cdata, n_components=3, accelerator="cpu")
 
-    assert [config["log1p"] for config in fits] == [False, True]
+    assert len(fits) == 1
+    assert OnePassRecipe(log1p=True) in fits[0]
+    assert cdata.trained_modules["pca"].config["zscore_statistics"] == OnePassRecipe(log1p=True).fingerprint()
 
 
 # --- pca() against the preprocessing and the PCA computed by hand ----------------------------------------
@@ -140,8 +144,9 @@ def preprocess_with_scanpy(counts_ng: np.ndarray, var_names_g: np.ndarray, keep_
     return adata.X[:, keep_g]
 
 
-def zscore_with_population_std(x_ng: np.ndarray, eps: float = 1e-4) -> np.ndarray:
-    return (x_ng - x_ng.mean(axis=0)) / (x_ng.std(axis=0) + eps)
+def zscore_with_sample_std(x_ng: np.ndarray, eps: float = 1e-4) -> np.ndarray:
+    """With the sample standard deviation, as scanpy's ``pp.scale`` and the api's statistics compute it."""
+    return (x_ng - x_ng.mean(axis=0)) / (x_ng.std(axis=0, ddof=1) + eps)
 
 
 @pytest.mark.parametrize("zscore", [True, False])
@@ -156,7 +161,7 @@ def test_pca_matches_pca_computed_by_hand(counts_and_cdata, zscore, use_hvg):
     n_components = len(keep_g)  # all of them: the randomized svd is then exact
 
     x_ng = preprocess_with_scanpy(counts_ng, var_names_g, keep_g)
-    x_ng = zscore_with_population_std(x_ng) if zscore else x_ng - x_ng.mean(axis=0)
+    x_ng = zscore_with_sample_std(x_ng) if zscore else x_ng - x_ng.mean(axis=0)
     _, singular_values_k, components_kg = np.linalg.svd(x_ng, full_matrices=False)
 
     torch.manual_seed(0)
@@ -178,7 +183,7 @@ def test_pca_embedding_matches_projection_computed_by_hand(counts_and_cdata):
     keep_g = np.sort(np.argsort(-counts_ng.sum(axis=0))[:10])
     cdata.hvg = var_names_g[keep_g]
 
-    x_ng = zscore_with_population_std(preprocess_with_scanpy(counts_ng, var_names_g, keep_g))
+    x_ng = zscore_with_sample_std(preprocess_with_scanpy(counts_ng, var_names_g, keep_g))
 
     torch.manual_seed(0)
     pca(cdata, n_components=len(keep_g), zscore=True, accelerator="cpu")
@@ -199,7 +204,7 @@ def test_pca_embedding_matches_projection_computed_by_hand(counts_and_cdata):
 
 
 def test_geometric_sketch_raises_without_obs_names_key(cdata):
-    del cdata.datamodule.batch_keys["obs_names_n"]
+    del cdata.datamodule.predict_batch_keys["obs_names_n"]
     with pytest.raises(ValueError):
         geometric_sketch(cdata, target_n_cells=10)
 
@@ -210,13 +215,13 @@ def test_geometric_sketch_raises_n_pcs_without_embedding_module_key(cdata):
 
 
 def test_geometric_sketch_raises_n_pcs_with_non_pca_embedding_module(cdata, hvg_computed):
-    # the hvg_computed fixture trains through the api, so the onepass module is registered as "onepass"
+    # the hvg_computed fixture trains through the api, so the onepass module is registered as "onepass_norm1e4"
     with pytest.raises(ValueError):
-        geometric_sketch(cdata, target_n_cells=10, n_pcs=2, embedding_module_key="onepass")
+        geometric_sketch(cdata, target_n_cells=10, n_pcs=2, embedding_module_key="onepass_norm1e4")
 
 
 def test_geometric_sketch_raises_for_unknown_embedding_module_key_and_lists_available(cdata, hvg_computed):
-    with pytest.raises(ValueError, match=r"No trained module 'scvi'.*Available: \['onepass'\]"):
+    with pytest.raises(ValueError, match=r"No trained module 'scvi'.*Available: \['onepass_norm1e4'"):
         geometric_sketch(cdata, target_n_cells=10, embedding_module_key="scvi")
 
 
@@ -403,7 +408,7 @@ def test_using_provides_and_restores_the_batch_keys_a_trained_module_needs(cdata
     assert set(cdata.datamodule.batch_keys) == original_batch_keys
 
     # a module that needs nothing extra leaves the datamodule alone
-    with cdata.using("onepass"):
+    with cdata.using("onepass_norm1e4"):
         assert set(cdata.datamodule.batch_keys) == original_batch_keys
 
 

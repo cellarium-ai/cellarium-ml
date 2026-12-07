@@ -379,3 +379,131 @@ def test_load_from_checkpoint(
     iter_data2 = collate_fn(module2.model.iter_data)
 
     torch.testing.assert_close(iter_data1["x_ng"], iter_data2["x_ng"])
+
+
+def _reference_batch_indices(
+    dataset: IterableDistributedAnnDataCollectionDataset,
+    rank: int,
+    num_replicas: int,
+    worker_id: int,
+    num_workers: int,
+    num_batches_that_stepped: int,
+) -> list[list[int]]:
+    """
+    The batches of ``IterableDistributedAnnDataCollectionDataset.__iter__`` as they were computed before
+    ``_batch_indices``: from a list of every cell of the epoch, padded, then sliced for the replica and the worker.
+    """
+    from itertools import islice
+
+    from boltons.iterutils import chunked_iter
+
+    n_obs = dataset.end_idx - dataset.start_idx
+    if dataset.drop_last_indices and n_obs % num_replicas != 0:
+        per_replica = n_obs // num_replicas
+    else:
+        per_replica = math.ceil(n_obs / num_replicas)
+    total_size = per_replica * num_replicas
+    if dataset.drop_incomplete_batch:
+        batches_per_replica = per_replica // dataset.batch_size
+    else:
+        batches_per_replica = math.ceil(per_replica / float(dataset.batch_size))
+
+    if dataset.shuffle:
+        rng = torch.Generator()
+        rng.manual_seed(dataset.shuffle_seed + dataset.epoch)
+        limits = [idx for idx in dataset.dadc.limits if idx > dataset.start_idx and idx < dataset.end_idx]
+        iter_limits = list(zip([dataset.start_idx] + limits, limits + [dataset.end_idx]))
+        limit_indices = torch.randperm(len(iter_limits), generator=rng).tolist()
+        indices: list[int] = []
+        for limit_idx in limit_indices:
+            lower, upper = iter_limits[limit_idx]
+            indices.extend((torch.randperm(upper - lower, generator=rng) + lower).tolist())
+    else:
+        indices = list(range(dataset.start_idx, dataset.end_idx))
+
+    if not dataset.drop_last_indices:
+        padding_size = total_size - len(indices)
+        if padding_size <= len(indices):
+            indices += indices[:padding_size]
+        else:
+            indices += (indices * math.ceil(padding_size / len(indices)))[:padding_size]
+    else:
+        indices = indices[:total_size]
+
+    batches = []
+    if dataset.iteration_strategy == "same_order":
+        indices = indices[rank:total_size:num_replicas]
+        for worker_batch_idx, batch_indices in enumerate(
+            islice(chunked_iter(indices, dataset.batch_size), worker_id, None, num_workers)
+        ):
+            if dataset.drop_incomplete_batch and len(batch_indices) < dataset.batch_size:
+                continue
+            if worker_batch_idx * num_workers + worker_id < num_batches_that_stepped:
+                continue
+            batches.append(batch_indices)
+    else:
+        indices = indices[rank * per_replica : (rank + 1) * per_replica]
+        per_worker = math.ceil(batches_per_replica / float(num_workers)) * dataset.batch_size
+        iter_start = worker_id * per_worker
+        indices = indices[iter_start : min(iter_start + per_worker, per_replica)]
+        for worker_batch_idx, batch_indices in enumerate(chunked_iter(indices, dataset.batch_size)):
+            if dataset.drop_incomplete_batch and len(batch_indices) < dataset.batch_size:
+                continue
+            if worker_batch_idx * num_workers + worker_id < num_batches_that_stepped:
+                continue
+            batches.append(batch_indices)
+    return batches
+
+
+@pytest.mark.parametrize("iteration_strategy", ["same_order", "cache_efficient"])
+@pytest.mark.parametrize("shuffle", [False, True], ids=["no shuffle", "shuffle"])
+@pytest.mark.parametrize("drop_last_indices", [False, True], ids=["pad", "drop last indices"])
+@pytest.mark.parametrize("drop_incomplete_batch", [False, True], ids=["keep incomplete", "drop incomplete"])
+@pytest.mark.parametrize(
+    "limits",
+    [[1], [25], [3, 6, 9, 12], [4, 8, 11], [5, 7, 20, 23]],
+    ids=["one cell", "one shard", "even shards", "uneven last shard", "uneven shards"],
+)
+def test_batch_indices_match_reference(
+    iteration_strategy: Literal["same_order", "cache_efficient"],
+    shuffle: bool,
+    drop_last_indices: bool,
+    drop_incomplete_batch: bool,
+    limits: list[int],
+):
+    """
+    Every worker of every replica reads the same batches as when the indices of the whole epoch were materialized as
+    a list (including the padding that starts over from the first cell, which can be longer than the data, and resuming
+    mid-epoch), without that list.
+    """
+    n_obs = limits[-1]
+    adata = AnnData(np.zeros((n_obs, 1), dtype=np.float32))
+    ranges = [(0, n_obs)] + ([(2, n_obs - 1)] if n_obs > 4 else [])
+    for (start_idx, end_idx), batch_size, epoch in [
+        (r, b, e) for r in ranges for b in [1, 3, 4] for e in ([0, 1] if shuffle else [0])
+    ]:
+        dataset = IterableDistributedAnnDataCollectionDataset(
+            adata,
+            batch_keys={"x_ng": AnnDataField("X")},
+            batch_size=batch_size,
+            iteration_strategy=iteration_strategy,
+            shuffle=shuffle,
+            shuffle_seed=7,
+            drop_last_indices=drop_last_indices,
+            drop_incomplete_batch=drop_incomplete_batch,
+            start_idx=start_idx,
+            end_idx=end_idx,
+        )
+        dataset.dadc.limits = limits
+        dataset.set_epoch(epoch)
+        for num_replicas in [1, 2, 3]:
+            for rank in range(num_replicas):
+                for num_workers in [1, 2, 3]:
+                    for worker_id in range(num_workers):
+                        for stepped in [0, 1, 5]:
+                            args = (rank, num_replicas, worker_id, num_workers, stepped)
+                            expected = _reference_batch_indices(dataset, *args)
+                            actual = list(dataset._batch_indices(*args))
+                            assert actual == expected, f"start/end {start_idx, end_idx}, batch_size {batch_size}, " + (
+                                f"epoch {epoch}, (rank, replicas, worker, workers, stepped) {args}"
+                            )

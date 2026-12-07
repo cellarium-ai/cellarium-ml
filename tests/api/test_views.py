@@ -15,6 +15,7 @@ from cellarium.ml.api.tools import pca
 from cellarium.ml.data import DistributedAnnDataCollection
 from cellarium.ml.models import OnePassMeanVarStd
 from cellarium.ml.utilities.data import AnnDataField, categories_to_codes
+from tests.api.helpers import train_batches_with_cell_names
 
 # the `cdata` fixture (tests/api/conftest.py): 40 cells in two h5ad files of 20, as h5ad files or as a deltacells
 # dataset in tiles of 15, with obs columns `cell_type` and `n_counts`
@@ -28,7 +29,7 @@ def _expected_x(cdata: CellariumData, positions: np.ndarray) -> np.ndarray:
 def _epoch(cdata: CellariumData) -> dict:
     """Everything the (training) dataloader of ``cdata`` yields in one epoch."""
     names, rows, sizes = [], [], []
-    for batch in cdata.datamodule.train_dataloader():
+    for batch in train_batches_with_cell_names(cdata.datamodule):
         names.extend(batch["obs_names_n"])
         rows.append(batch["x_ng"].to_dense().numpy())
         sizes.append(len(batch["obs_names_n"]))
@@ -285,8 +286,8 @@ def test_a_view_trains_a_model_on_its_own_cells(cdata):
     assert "pca" in view.trained_modules
     assert view.trained_modules["pca"].module.model.n_components == 3
     # the statistics were fit to the cells of the view, and the parent has nothing
-    assert len(view._fit_cache) > 0
-    assert len(cdata.trained_modules) == 0 and len(cdata._fit_cache) == 0
+    assert "onepass_norm1e4_log1p" in view.trained_modules
+    assert len(cdata.trained_modules) == 0
 
 
 def test_views_use_extra_batch_keys_of_trained_modules(make_h5ad_files):
@@ -383,7 +384,7 @@ def test_a_view_has_its_own_state_with_snapshots_of_obsm_and_obs_computed(cdata)
     assert view.obs_computed["flag"].tolist() == cdata.obs_computed["flag"].iloc[positions].tolist()
     assert np.array_equal(view.obs_computed["score"], np.arange(40)[positions] * 1.5)
     # everything else starts empty
-    assert view.hvg is None and len(view.trained_modules) == 0 and len(view._fit_cache) == 0
+    assert view.hvg is None and len(view.trained_modules) == 0
     # and is independent of the parent
     view.obsm["emb"][0, 0] = -1
     view.obsm["other"] = np.zeros((4, 1))

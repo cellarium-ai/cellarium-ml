@@ -147,10 +147,11 @@ def test_the_threads_give_the_same_labels_as_one_thread(cdata):
     import numba
 
     _set_up(cdata)
+    numba_threads = numba.get_num_threads()
     _propagate(cdata, "cl", "emb", key_added="serial", method="approximate", n_jobs=1)
-    assert numba.get_num_threads() == numba.config.NUMBA_NUM_THREADS  # restored
+    assert numba.get_num_threads() == numba_threads  # restored
     _propagate(cdata, "cl", "emb", key_added="parallel", method="approximate", n_jobs=2, chunk_size=2)
-    assert numba.get_num_threads() == numba.config.NUMBA_NUM_THREADS
+    assert numba.get_num_threads() == numba_threads
     assert cdata.obs_computed["parallel"].notna().all()
     _same_results(cdata, "serial", "parallel")
 

@@ -1104,3 +1104,58 @@ def test_a_model_without_its_training_state_cannot_be_trained(index: int):
     model.free_training_state()
     with pytest.raises(RuntimeError, match="free_training_state"):
         model.on_train_start(SimpleNamespace(world_size=1))  # type: ignore[arg-type]
+
+
+def _nnls_problem(m: int = 40, n: int = 8, n_columns: int = 30, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    """A non-negative A with correlated columns, and right-hand sides with sparse non-negative solutions plus noise
+    (so some constraints are active), one of them all zeros."""
+    rng = np.random.default_rng(seed)
+    A = rng.random((m, n)) + 0.5 * rng.random((m, 1))  # a shared component makes the columns correlated
+    x_true = rng.random((n, n_columns)) * (rng.random((n, n_columns)) < 0.5)
+    B = A @ x_true + 0.1 * rng.standard_normal((m, n_columns))
+    B[:, 0] = 0.0
+    return torch.tensor(A, dtype=torch.float64), torch.tensor(B, dtype=torch.float64)
+
+
+def test_solve_nnls_fista_matches_scipy_nnls():
+    from scipy.optimize import nnls
+
+    A, B = _nnls_problem()
+    x = nmf_module.solve_nnls_fista(A, B, max_iter=50_000, rtol=1e-12)
+    expected = np.stack([nnls(A.numpy(), b)[0] for b in B.numpy().T], axis=1)
+    np.testing.assert_allclose(x.numpy(), expected, atol=1e-8)
+    assert (x[:, 0] == 0).all()
+
+    # with the defaults, in float32, as loadings are inferred: every column to a fraction of a percent
+    x32 = nmf_module.solve_nnls_fista(A.float(), B.float())
+    column_error = np.linalg.norm(x32.double().numpy() - expected, axis=0) / np.maximum(
+        np.linalg.norm(expected, axis=0), 1e-12
+    )
+    assert column_error.max() < 5e-3
+
+
+def test_solve_nnls_fista_checks_its_tolerance_every_check_every_iterations():
+    A, B = _nnls_problem()
+    # a tolerance that every iteration meets: the solve stops at the first check
+    stopped = nmf_module.solve_nnls_fista(A, B, rtol=1.0, check_every=25)
+    torch.testing.assert_close(stopped, nmf_module.solve_nnls_fista(A, B, max_iter=25, rtol=0.0))
+    # and with one that none meets, it runs max_iter iterations
+    capped = nmf_module.solve_nnls_fista(A, B, max_iter=60, rtol=0.0, check_every=25)
+    assert not torch.equal(capped, nmf_module.solve_nnls_fista(A, B, max_iter=50, rtol=0.0))
+
+
+def test_solve_nnls_fista_solves_each_column_as_if_alone():
+    # the columns converge at different checks: each is returned as it is at its own, whatever the others in the batch
+    A, B = _nnls_problem()
+    together = nmf_module.solve_nnls_fista(A, B, rtol=1e-6)
+    alone = torch.cat([nmf_module.solve_nnls_fista(A, B[:, [j]], rtol=1e-6) for j in range(B.shape[1])], dim=1)
+    torch.testing.assert_close(together, alone, rtol=1e-12, atol=1e-12)
+
+
+def test_solve_nnls_fista_solves_a_batch_of_problems_independently():
+    problems = [_nnls_problem(seed=seed) for seed in range(3)]
+    A_rmn = torch.stack([A for A, _ in problems])
+    B_rmk = torch.stack([B for _, B in problems])
+    x_rnk = nmf_module.solve_nnls_fista(A_rmn, B_rmk, max_iter=5000, rtol=1e-10)
+    for r, (A, B) in enumerate(problems):
+        torch.testing.assert_close(x_rnk[r], nmf_module.solve_nnls_fista(A, B, max_iter=5000, rtol=1e-10))
