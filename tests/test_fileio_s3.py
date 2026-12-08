@@ -25,8 +25,12 @@ from cellarium.ml.api.utils import (  # noqa: E402
     get_h5ad_files_n_cells,
     h5ad_paths_from_s3_bucket,
 )
-from cellarium.ml.data import DistributedAnnDataCollection, get_s3_fs, read_h5ad_file  # noqa: E402
-from cellarium.ml.data import fileio  # noqa: E402
+from cellarium.ml.data import (  # noqa: E402
+    DistributedAnnDataCollection,
+    fileio,  # noqa: E402
+    get_s3_fs,
+    read_h5ad_file,
+)
 from tests.common import moto_s3_client  # noqa: E402
 
 BUCKET = "cellarium-test"

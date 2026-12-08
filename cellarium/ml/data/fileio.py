@@ -21,8 +21,8 @@ T = TypeVar("T")
 
 _S3_COPY_CHUNK = 16 * 2**20  # bytes per read when downloading a whole file from S3
 
-# fsspec options for S3 that decide how requests are authenticated: if the fsspec config sets any of them, it is followed
-# as it is, and the anonymous fallback of `get_s3_fs` is not used
+# fsspec options for S3 that decide how requests are authenticated: if the fsspec config sets any of them, it is
+# followed as it is, and the anonymous fallback of `get_s3_fs` is not used
 _S3_AUTH_OPTIONS = frozenset({"anon", "key", "secret", "token", "profile", "session"})
 
 # S3 error codes that mean the credentials (or the lack of them) are the problem, or may be: "400" and "403" are what a
@@ -161,7 +161,8 @@ def reset_s3_fs() -> None:
 
 
 def _is_s3_access_error(error: BaseException) -> bool:
-    """Whether ``error`` (or an exception that caused it) is S3 refusing the request, or a failure to get credentials."""
+    """Whether ``error`` (or an exception that caused it) is S3 refusing the request, or a failure to get
+    credentials."""
     from botocore.exceptions import (
         ClientError,
         CredentialRetrievalError,
