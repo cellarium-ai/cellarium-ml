@@ -55,8 +55,8 @@ def test_create_rejects_bad_paths(h5ad_paths, tmp_path):
     out = str(tmp_path / "out")
     with pytest.raises(FileNotFoundError):
         create_deltacells_dataset([*h5ad_paths, str(tmp_path / "missing.h5ad")], out, log=None)
-    with pytest.raises(ValueError, match="not supported"):
-        create_deltacells_dataset(["s3://bucket/a.h5ad"], out, log=None)
+    with pytest.raises(ValueError, match="not supported"):  # only gs:// and s3:// remote paths
+        create_deltacells_dataset(["ftp://host/a.h5ad"], out, log=None)
     with pytest.raises(ValueError):
         create_deltacells_dataset([], out, log=None)
     assert not os.path.exists(out)

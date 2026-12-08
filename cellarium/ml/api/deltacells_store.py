@@ -21,7 +21,7 @@ from tqdm import tqdm
 from cellarium.ml.api._cell_ids import CELL_ID_COLUMN
 from cellarium.ml.api._view_collections import _obs_frame, available_memory_bytes, read_blocks, shard_blocks
 
-_GCS_PREFIX = "gs://"
+_REMOTE_PREFIXES = ("gs://", "s3://")
 _MAX_COUNT = 2**31 - 1  # the largest count that deltacells can store
 _MIN_SHARDS_PER_TASK = 8  # a task of the workers is cut off inside a shard only once it reads this many (see `_tasks`)
 _WORKER_BASE_BYTES = 400 * 2**20  # a worker's memory, besides about BYTES_PER_NNZ bytes per nonzero of its tile
@@ -29,14 +29,16 @@ _MEMORY_FRACTION = 0.7  # of the available memory, that the workers may use
 
 
 def _check_h5ad_paths(h5ad_paths: Sequence[str]) -> list[str]:
-    """Check that ``h5ad_paths`` are local files that exist or ``gs://`` paths (those are checked when they are read, in
-    parallel: checking thousands of them one by one here would be slow)."""
+    """Check that ``h5ad_paths`` are local files that exist or ``gs://`` or ``s3://`` paths (those are checked when they
+    are read, in parallel: checking thousands of them one by one here would be slow)."""
     if isinstance(h5ad_paths, str) or len(h5ad_paths) == 0:
         raise ValueError("h5ad_paths must be a non-empty list of paths")
     for path in h5ad_paths:
         if "://" in path:
-            if not path.startswith(_GCS_PREFIX):
-                raise ValueError(f"{path!r} is not supported: h5ad files must be local paths or gs:// paths")
+            if not path.startswith(_REMOTE_PREFIXES):
+                raise ValueError(
+                    f"{path!r} is not supported: h5ad files must be local paths, gs:// paths or s3:// paths"
+                )
         elif not os.path.isfile(path):
             raise FileNotFoundError(path)
     return list(h5ad_paths)
@@ -75,25 +77,37 @@ def create_deltacells_dataset(
     tissue, ...) shuffle the cells across the files first, for example with a backed shuffling tool such as
     ``annslicer``.
 
-    The h5ad files and ``output`` can be local or in Google Cloud Storage (``gs://...``; needs ``gcsfs``). The
-    credentials are the Google *Application Default Credentials*, not the login of ``gcloud`` / ``gsutil``: on a
-    Compute Engine VM run ``gcloud auth application-default login`` if the VM's service account cannot write to
-    ``output`` (a permission problem is reported before the files are read).
+    The h5ad files and ``output`` can be local, in Google Cloud Storage (``gs://...``; needs ``cellarium-ml[gcs]``) or
+    in AWS S3 (``s3://...``; needs ``cellarium-ml[s3]``). Credentials are never passed in:
 
-    The dataset never has to fit on the local disk. Each ``gs://`` h5ad file is downloaded to
-    ``staging_dir`` just before it is needed and deleted when it is done, and each tile of a ``gs://`` output is
+    * For ``gs://`` they are the Google *Application Default Credentials*, not the login of ``gcloud`` / ``gsutil``:
+      on a Compute Engine VM run ``gcloud auth application-default login`` if the VM's service account cannot write
+      to ``output`` (a permission problem is reported before the files are read).
+    * For ``s3://`` they are those of the default AWS credential chain, as for the ``aws`` command (the ``AWS_*``
+      environment variables, the profile ``AWS_PROFILE`` of ``~/.aws/config``, or the machine's role). If they
+      expire, renew them (for example ``aws sso login``) and run again, without restarting Python. With no
+      credentials at all, public buckets are read anonymously. For a requester-pays bucket, set
+      ``FSSPEC_S3_REQUESTER_PAYS=true`` (see :func:`~cellarium.ml.data.get_s3_fs`), or pass
+      ``storage_options={"requester_pays": True}`` (the options of the fsspec filesystems, as for
+      :func:`deltacells.convert.convert_h5ad`).
+
+    The dataset never has to fit on the local disk. Each remote h5ad file is downloaded to
+    ``staging_dir`` just before it is needed and deleted when it is done, and each tile of a remote output is
     uploaded as soon as it is written (the manifest last) and then deleted. So ``staging_dir`` needs room for the h5ad
-    files that are in use at the same time, roughly ``5 * workers`` of them, plus a few tiles. List the ``gs://`` files
-    one by one (they are not expanded). The files in GCS are only ever read, never changed or deleted.
+    files that are in use at the same time, roughly ``5 * workers`` of them, plus a few tiles. List the remote files
+    one by one (they are not expanded; :func:`~cellarium.ml.api.h5ad_paths_from_google_bucket` and
+    :func:`~cellarium.ml.api.h5ad_paths_from_s3_bucket` list the h5ad files of a bucket). The remote h5ad files are
+    only ever read, never changed or deleted.
 
     ``overwrite`` deletes the dataset at ``output`` first (also an incomplete one left by a failed run); if ``output``
     has anything else in it, or an input file is inside it, this raises instead and nothing is deleted. If the
-    conversion fails part way, what was uploaded stays in a ``gs://`` ``output`` (without a manifest, so it is not a
+    conversion fails part way, what was uploaded stays in a remote ``output`` (without a manifest, so it is not a
     usable dataset): run again with ``overwrite=True``, or delete it yourself.
 
     Args:
-        h5ad_paths: h5ad files (local paths or ``gs://`` paths), in cell order.
-        output: Local directory or ``gs://bucket/prefix`` to create. It must be empty or not exist unless ``overwrite``.
+        h5ad_paths: h5ad files (local paths, ``gs://`` paths or ``s3://`` paths), in cell order.
+        output: Local directory, ``gs://bucket/prefix`` or ``s3://bucket/prefix`` to create. It must be empty or not
+            exist unless ``overwrite``.
         tile_size: Cells per tile (the unit of reading and of shuffling); ``10_000`` is a good default.
         obs_exclude: ``obs`` columns not to store.
         sort_genes: Store the genes by decreasing total counts. The counts are summed over up to
@@ -106,10 +120,10 @@ def create_deltacells_dataset(
         sort_genes_max_files: Files, spread evenly over ``h5ad_paths``, that the gene order is computed from (all of
             them if there are no more, or if ``None``). One pass over ``X`` of the files used, so with thousands of
             (shuffled) files a few are enough.
-        staging_dir: Scratch directory for the ``gs://`` h5ad files being read and the tiles waiting to be uploaded
+        staging_dir: Scratch directory for the remote h5ad files being read and the tiles waiting to be uploaded
             (default: the system temp directory). It is not used if everything is local.
         log: Called with progress messages (``None`` to be silent).
-        filesystem: An fsspec filesystem to use for ``gs://`` paths instead of ``gcsfs`` (for testing).
+        filesystem: An fsspec filesystem to use for remote paths instead of ``gcsfs`` / ``s3fs`` (for testing).
         **convert_kwargs: Further arguments of :func:`deltacells.convert.convert_h5ad`, for example ``level`` (the zstd
             level, ``19`` by default: the smallest files, but slow to write; ``12`` is about four times faster and 6%
             larger), ``max_categories`` or ``var=False``, ``progress_interval`` (seconds between the progress lines
@@ -136,9 +150,9 @@ def create_deltacells_dataset(
         log=log,
         **convert_kwargs,
     )
-    # a local path is a literal here, not a glob pattern (a gs:// path never is); the order of the list is the order of
-    # the cells
-    patterns = [f if f.startswith(_GCS_PREFIX) else glob.escape(f) for f in files]
+    # a local path is a literal here, not a glob pattern (a remote path never is, and is passed as it is); the order of
+    # the list is the order of the cells
+    patterns = [f if f.startswith(_REMOTE_PREFIXES) else glob.escape(f) for f in files]
     convert_h5ad(patterns, output, sort_files=False, **convert)
     return output
 
@@ -324,14 +338,15 @@ def write_collection_to_deltacells(
 ) -> str:
     """
     Write all the cells of ``collection`` (a :class:`~cellarium.ml.data.DistributedCollection`), in order, as a
-    deltacells dataset at ``output`` (a local directory or ``gs://bucket/prefix``), in tiles of ``tile_size`` cells with
+    deltacells dataset at ``output`` (a local directory, ``gs://bucket/prefix`` or ``s3://bucket/prefix``; see
+    :func:`create_deltacells_dataset` for the credentials), in tiles of ``tile_size`` cells with
     their ``obs`` (every column, and the ``obs_names``) and ``var``. If ``cell_ids`` (one integer per cell) is given, it
     is stored as the ``obs`` column ``cellarium_cell_id`` (replacing one that the cells have), which is what
     :attr:`~cellarium.ml.api.CellariumData.cell_ids` reads when the dataset is opened. This is one pass over the cells,
     plus one over up
     to ``sort_genes_max_tiles`` tiles spread over them, to sort the genes by decreasing total counts (better
     compression). ``X`` must hold integer counts from 0 to 2**31 - 1. If it does not, or the writing fails otherwise,
-    nothing is left at a local ``output``, and a ``gs://`` ``output`` has no manifest. A ``gs://`` ``output`` is
+    nothing is left at a local ``output``, and a remote ``output`` has no manifest. A remote ``output`` is
     uploaded tile by tile as it is written (the manifest last), through a small scratch directory in ``staging_dir``;
     ``overwrite`` deletes only the files of a deltacells dataset that are at ``output`` (and raises if there is
     anything else). ``writer_kwargs`` are passed to :class:`deltacells.DatasetWriter`.

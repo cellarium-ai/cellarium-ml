@@ -36,7 +36,11 @@ from torch.utils._pytree import tree_leaves
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from cellarium.ml.data.fileio import call_with_s3_fs
+
 T = TypeVar("T")
+
+_REMOTE_PREFIXES = ("gs://", "s3://", "http://", "https://")
 
 # Create a global placeholder for the process workers so they only authenticate once.
 _GCS_FS = None
@@ -249,9 +253,15 @@ def get_h5ad_file_obs(h5ad_path: str) -> pd.DataFrame:
 
 
 def _h5ad_source(h5ad_paths: list[str]) -> str:
-    """Where the h5ad files live, for progress bar labels: GCS, URLs, local files or mixed locations."""
+    """Where the h5ad files live, for progress bar labels: GCS, S3, URLs, local files or mixed locations."""
     sources = {
-        "GCS" if path.startswith("gs://") else "URLs" if path.startswith(("http://", "https://")) else "local files"
+        "GCS"
+        if path.startswith("gs://")
+        else "S3"
+        if path.startswith("s3://")
+        else "URLs"
+        if path.startswith(("http://", "https://"))
+        else "local files"
         for path in h5ad_paths
     }
     return sources.pop() if len(sources) == 1 else "mixed locations"
@@ -609,7 +619,7 @@ def harmonize_obs_categories(h5ad_paths: Sequence[str], columns: Sequence[str] |
         ValueError: If some files are not local, or a column is not categorical with the same type in every file, or
             is ordered with categories that are not the same in every file (the order of the union would be arbitrary).
     """
-    remote = [path for path in h5ad_paths if path.startswith(("gs://", "http://", "https://"))]
+    remote = [path for path in h5ad_paths if path.startswith(_REMOTE_PREFIXES)]
     if remote:
         raise ValueError(f"Only local h5ad files can be rewritten, but {_files_preview(remote)} are not local.")
     paths = list(h5ad_paths)
@@ -805,8 +815,18 @@ def _h5ad_file_read_elem(h5ad_path: str, fun: Callable[[h5py.File], T]) -> T:
             with h5py.File(f, "r") as h5handle:
                 return fun(h5handle)
 
+    def _s3_version(h5ad_path: str) -> T:
+        def read(fs) -> T:
+            with fs.open(h5ad_path, "rb", block_size=65536, cache_type="blockcache") as f:
+                with h5py.File(f, "r") as h5handle:
+                    return fun(h5handle)
+
+        return call_with_s3_fs(read, h5ad_path)
+
     if h5ad_path.startswith("gs://"):
         out = _gcloud_version(h5ad_path)
+    elif h5ad_path.startswith("s3://"):
+        out = _s3_version(h5ad_path)
     elif h5ad_path.startswith("http://") or h5ad_path.startswith("https://"):
         out = _url_version(h5ad_path)
     else:
@@ -824,6 +844,19 @@ def h5ad_paths_from_google_bucket(gs_bucket_path: str) -> list[str]:
     fs = get_gcs_fs()
     paths = fs.ls(gs_bucket_path[5:])
     return [f"gs://{path}" for path in paths if path.endswith(".h5ad")]
+
+
+def h5ad_paths_from_s3_bucket(s3_bucket_path: str) -> list[str]:
+    """
+    The ``s3://`` paths of the h5ad files directly under ``s3_bucket_path`` (``s3://bucket`` or
+    ``s3://bucket/prefix``), in the order of their names. This needs the optional dependency ``s3fs``
+    (``pip install 'cellarium-ml[s3]'``); for credentials, public and requester-pays buckets, see
+    :func:`cellarium.ml.data.get_s3_fs`.
+    """
+    if not s3_bucket_path.startswith("s3://"):
+        raise ValueError("Invalid S3 bucket path -- must start with 's3://'")
+    paths = call_with_s3_fs(lambda fs: fs.ls(s3_bucket_path, detail=False), s3_bucket_path)
+    return sorted(f"s3://{path}" for path in paths if path.endswith(".h5ad"))
 
 
 class PreciseProgressBar(TQDMProgressBar):
