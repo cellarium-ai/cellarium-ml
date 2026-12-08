@@ -13,7 +13,15 @@ from cellarium.ml.data.distributed_deltacells import (
     DeltaCellsBatchCollection,
     DistributedDeltaCellsCollection,
 )
-from cellarium.ml.data.fileio import read_h5ad_file, read_h5ad_gcs, read_h5ad_local, read_h5ad_url
+from cellarium.ml.data.fileio import (
+    get_s3_fs,
+    read_h5ad_file,
+    read_h5ad_gcs,
+    read_h5ad_local,
+    read_h5ad_s3,
+    read_h5ad_url,
+    reset_s3_fs,
+)
 from cellarium.ml.data.pytree_dataset import PyTreeDataset
 from cellarium.ml.data.schema import AnnDataSchema
 
@@ -28,8 +36,11 @@ __all__ = [
     "IterableDistributedAnnDataCollectionDataset",
     "LazyAnnData",
     "PyTreeDataset",
+    "get_s3_fs",
     "read_h5ad_file",
     "read_h5ad_gcs",
     "read_h5ad_local",
+    "read_h5ad_s3",
     "read_h5ad_url",
+    "reset_s3_fs",
 ]

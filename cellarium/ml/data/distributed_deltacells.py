@@ -238,7 +238,8 @@ class DistributedDeltaCellsCollection(DeltaCellsBatchCollection):
 
     Args:
         uri:
-            Dataset location: a local path or ``gs://bucket/prefix``.
+            Dataset location: a local path, ``gs://bucket/prefix`` or ``s3://bucket/prefix`` (with the default AWS
+            credential chain; see :func:`~cellarium.ml.data.get_s3_fs`).
         max_cached_tiles:
             Decoded tiles kept in memory per process (about 8 bytes per nonzero each).
         max_prefetch_tiles:

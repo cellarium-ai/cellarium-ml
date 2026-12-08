@@ -1413,8 +1413,9 @@ class CellariumData:
     @classmethod
     def from_deltacells(cls, uri: str, **kwargs: Any) -> "CellariumData":
         """
-        Read the cells from the deltacells dataset at ``uri`` (a local path or ``gs://bucket/prefix``). The keyword
-        arguments are those of the constructor, except ``h5ad_paths``, ``nexus_extract_uniform_sizes`` and
+        Read the cells from the deltacells dataset at ``uri`` (a local path, ``gs://bucket/prefix`` or
+        ``s3://bucket/prefix``; see :func:`~cellarium.ml.api.create_deltacells_dataset` for the credentials). The
+        keyword arguments are those of the constructor, except ``h5ad_paths``, ``nexus_extract_uniform_sizes`` and
         ``obs_parquet_path``, which only apply to h5ad files.
         """
         return cls(deltacells_uri=uri, **kwargs)
@@ -1549,17 +1550,19 @@ class CellariumData:
         with :meth:`save_labels` and :meth:`load_labels`.
 
         Args:
-            uri: A local directory or a ``gs://bucket/prefix`` (each tile is uploaded as it is written, which needs
-                ``gcsfs``). It must be empty or not exist unless ``overwrite``.
+            uri: A local directory, a ``gs://bucket/prefix`` or an ``s3://bucket/prefix`` (each tile is uploaded as it
+                is written, which needs ``cellarium-ml[gcs]`` or ``cellarium-ml[s3]``; see
+                :func:`~cellarium.ml.api.create_deltacells_dataset` for the credentials). It must be empty or not exist
+                unless ``overwrite``.
             tile_size: Cells per tile (the unit of reading and of shuffling).
             sort_genes: Store the genes by decreasing total counts (better compression).
             overwrite: Replace an existing dataset at ``uri``: the files of a deltacells dataset that are there are
                 deleted first; if there is anything else, this raises instead.
-            staging_dir: Scratch directory for the tiles waiting to be uploaded to ``gs://`` (default: the system temp
+            staging_dir: Scratch directory for the tiles waiting to be uploaded (default: the system temp
                 directory). Only a few tiles are ever there, not the dataset.
             deltacells_kwargs: Arguments for opening the new dataset, as for :class:`CellariumData` (by default those
                 this data was opened with, if it was read from a deltacells dataset).
-            filesystem: An fsspec filesystem to upload with instead of ``gcsfs`` (for testing).
+            filesystem: An fsspec filesystem to upload with instead of ``gcsfs`` / ``s3fs`` (for testing).
             level: The zstd level of the tiles: 9 makes files about 7% larger than deltacells' default of 19, which
                 takes about five times as long to compress (most of the time of writing, at that level).
             num_workers: Worker processes that read, compress and write the tiles (default: the cores, limited so that
