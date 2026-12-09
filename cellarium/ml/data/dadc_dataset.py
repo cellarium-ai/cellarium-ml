@@ -103,6 +103,11 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
             For collections that can prefetch (``dadc.supports_prefetch``), the number of upcoming shards, beyond those
             of the current batch, that the dataset announces to ``dadc.prefetch`` while it iterates. It has no effect on
             the order of the data or on collections that cannot prefetch.
+        drop_padding_indices:
+            If ``True`` (and :attr:`drop_last_indices` is ``False``), the extra indices that would make the data evenly
+            divisible across the replicas are left out, so that every cell is read exactly once in an epoch (some
+            replicas then read one cell fewer than others, and a batch that would only have extra indices is not
+            yielded). For passes that compute something of every cell, such as per-cell metrics.
     """
 
     def __init__(
@@ -120,6 +125,7 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
         worker_seed: int | None = None,
         test_mode: bool = False,
         prefetch_lookahead: int = 2,
+        drop_padding_indices: bool = False,
     ) -> None:
         self.dadc = dadc
         if isinstance(dadc, AnnData):
@@ -139,6 +145,7 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
         self.resume_step: int | None = None
         self.test_mode = test_mode
         self.prefetch_lookahead = prefetch_lookahead
+        self.drop_padding_indices = drop_padding_indices
 
     def __len__(self) -> int:
         """
@@ -527,7 +534,11 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
 
         def cells(start: int, stop: int, step: int = 1) -> list[int]:
             """The cells at the places ``start:stop:step`` of the epoch."""
-            places_n = np.arange(start, stop, step, dtype=np.int64) % n_obs
+            places_n = np.arange(start, stop, step, dtype=np.int64)
+            if getattr(self, "drop_padding_indices", False):
+                # the places past the last cell would start over from the first cell: leave them out
+                places_n = places_n[places_n < n_obs]
+            places_n %= n_obs
             return (places_n + self.start_idx if order_n is None else order_n[places_n]).tolist()
 
         if self.iteration_strategy == "same_order":
@@ -541,7 +552,9 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
                     continue
                 if batch_idx < num_batches_that_stepped:
                     continue
-                yield cells(rank + first * num_replicas, rank + last * num_replicas, num_replicas)
+                batch = cells(rank + first * num_replicas, rank + last * num_replicas, num_replicas)
+                if batch:
+                    yield batch
 
         elif self.iteration_strategy == "cache_efficient":
             # the replica's place p is the epoch's place rank * per_replica + p; the worker reads a contiguous run of
@@ -558,7 +571,9 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
                 current_batch_idx = worker_batch_idx * num_workers + worker_id
                 if current_batch_idx < num_batches_that_stepped:
                     continue
-                yield cells(replica_start + first, replica_start + last)
+                batch = cells(replica_start + first, replica_start + last)
+                if batch:
+                    yield batch
 
     def _read_batches(self, batches: Iterable[list[int]]) -> Iterator[dict[str, dict[str, np.ndarray] | np.ndarray]]:
         """

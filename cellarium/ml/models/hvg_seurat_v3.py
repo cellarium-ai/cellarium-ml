@@ -123,6 +123,9 @@ class HVGSeuratV3(CellariumModel):
         onepass_checkpoint: The path of a checkpoint (local or remote) of a :class:`OnePassMeanVarStd` trained on the
             raw counts (see above), whose statistics replace epoch 0. It is read when the model is initialized
             for training.
+        genes_included: The genes to select from (names among ``var_names_g``), as if the others were not in the
+            data: the LOESS fit of each batch is of these genes only, and only they are ranked. The others are not
+            highly variable, and have no rank or normalized variance (``NaN``). All of the genes by default.
     """
 
     _VALID_FLAVORS = frozenset({"seurat_v3", "seurat_v3_paper"})
@@ -142,6 +145,7 @@ class HVGSeuratV3(CellariumModel):
         accumulator_dtype: Literal["float32", "float64"] = "float64",
         onepass: OnePassMeanVarStd | None = None,
         onepass_checkpoint: str | None = None,
+        genes_included: list[str] | np.ndarray | None = None,
     ) -> None:
         super().__init__()
         if flavor not in self._VALID_FLAVORS:
@@ -160,6 +164,17 @@ class HVGSeuratV3(CellariumModel):
         self.var_names_g = var_names_g
         n_vars = len(var_names_g)
         self.n_vars = n_vars
+        if genes_included is None:
+            self.included_g = np.ones(n_vars, dtype=bool)
+        else:
+            wanted = pd.Index(np.asarray(genes_included).astype(str))
+            names = pd.Index(np.asarray(var_names_g).astype(str))
+            unknown = wanted.difference(names)
+            if len(unknown):
+                raise ValueError(f"genes_included has names that are not genes, for example {unknown[:5].tolist()}.")
+            self.included_g = np.asarray(names.isin(wanted), dtype=bool)
+            if not self.included_g.any():
+                raise ValueError("genes_included is empty.")
         if isinstance(n_top_genes, int):
             self.n_top_genes_list = [n_top_genes]
         else:
@@ -352,7 +367,8 @@ class HVGSeuratV3(CellariumModel):
             # Unbiased (sample) variance with Bessel's correction, matching Scanpy's correction=1
             var_g = m2_bg[b] / (N - 1)
 
-            not_const = var_g > 0
+            # the fit is of the genes that are included, as if the others were not in the data
+            not_const = (var_g > 0) & self.included_g
             estimated_var = np.zeros(n_vars, dtype=np.float64)
 
             if not_const.any():
@@ -362,6 +378,7 @@ class HVGSeuratV3(CellariumModel):
 
             reg_std = np.sqrt(10**estimated_var)  # shape (n_vars,)
             clip_val = reg_std * np.sqrt(N) + mean_g
+            clip_val[~self.included_g] = np.inf  # (their sums are not used)
 
             dtype, device = self.reg_std_bg.dtype, self.reg_std_bg.device
             self.mean_bg[b] = torch.as_tensor(mean_g, dtype=dtype, device=device)
@@ -419,18 +436,26 @@ class HVGSeuratV3(CellariumModel):
         # have norm_gene_vars == 0 and would otherwise pollute num_batches_high_var
         # and median_ranked with arbitrary rankings of equal values.
         valid_b = n_b >= self.batch_n_cell_minimum
-        norm_gene_vars_valid_vg = norm_gene_var_bg[valid_b]
+        # only the included genes are ranked
+        included_g = self.included_g
+        norm_gene_vars_valid_vk = norm_gene_var_bg[valid_b][:, included_g]
 
         # Rank genes within each valid batch v
         # (genes with identical counts in a batch tie exactly; a stable sort breaks the tie by gene order, instead of
         # by whatever the unstable sort does with the rounding noise of the other genes)
-        hvg_rank_vg = np.argsort(np.argsort(-norm_gene_vars_valid_vg, axis=1, kind="stable"), axis=1).astype(np.float32)
-        num_batches_high_var_v = (hvg_rank_vg < n_top_genes).sum(axis=0).astype(int)
-        hvg_rank_vg[hvg_rank_vg >= n_top_genes] = np.nan
-        masked_hvg_rank_vg = np.ma.masked_invalid(hvg_rank_vg)
-        median_hvg_rank_g = np.ma.median(masked_hvg_rank_vg, axis=0).filled(np.nan)
+        hvg_rank_vk = np.argsort(np.argsort(-norm_gene_vars_valid_vk, axis=1, kind="stable"), axis=1).astype(np.float32)
+        num_batches_high_var_k = (hvg_rank_vk < n_top_genes).sum(axis=0).astype(int)
+        hvg_rank_vk[hvg_rank_vk >= n_top_genes] = np.nan
+        masked_hvg_rank_vk = np.ma.masked_invalid(hvg_rank_vk)
+        median_hvg_rank_k = np.ma.median(masked_hvg_rank_vk, axis=0).filled(np.nan)
 
-        variances_norm_g = norm_gene_vars_valid_vg.mean(axis=0)
+        # the genes that are not included have no rank, no normalized variance, and are high-variance in no batch
+        num_batches_high_var_v = np.zeros(n_vars, dtype=int)
+        num_batches_high_var_v[included_g] = num_batches_high_var_k
+        median_hvg_rank_g = np.full(n_vars, np.nan, dtype=median_hvg_rank_k.dtype)
+        median_hvg_rank_g[included_g] = median_hvg_rank_k
+        variances_norm_g = np.full(n_vars, np.nan)
+        variances_norm_g[included_g] = norm_gene_vars_valid_vk.mean(axis=0)
 
         df = pd.DataFrame(
             index=pd.Index(self.var_names_g, name="gene"),
@@ -452,7 +477,7 @@ class HVGSeuratV3(CellariumModel):
         else:  # seurat_v3_paper
             # Primary: nbatches descending; tiebreaker: rank ascending.
             sort_positions_g = np.lexsort((rank_vals_g, -nbatches_vals_g))
-        eligible_g = df["highly_variable_nbatches"].values >= self.n_batch_minimum
+        eligible_g = (df["highly_variable_nbatches"].values >= self.n_batch_minimum) & included_g
         eligible_in_sort_order_g = sort_positions_g[eligible_g[sort_positions_g]]
         hvg_flags = np.zeros(len(df), dtype=bool)
         hvg_flags[eligible_in_sort_order_g[:n_top_genes]] = True

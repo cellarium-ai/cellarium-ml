@@ -11,6 +11,7 @@ The cell counts are not copied. The directory holds the arguments that opened th
 * ``manifest.pkl``: the arguments, what identifies the cells, and the keys of the rest. It is written last, so a
   directory without it is an unfinished save;
 * ``obs_computed.parquet``, as :meth:`CellariumData.save_labels` writes it;
+* ``var_computed.parquet``: the entries of ``var_computed``, indexed by the feature names;
 * ``obsm/<i>.npy``: one array each, which loading memory maps rather than reads;
 * ``hvg.parquet``;
 * ``modules/<i>.ckpt`` and ``modules/<i>.meta.pt``: each trained module as a Lightning checkpoint (read with
@@ -31,12 +32,14 @@ import pandas as pd
 import torch
 
 from cellarium.ml import CellariumModule
+from cellarium.ml.api._features import QCFeatureSets, feature_mask
 from cellarium.ml.api._obsm_storage import RowSubset
 from cellarium.ml.api.cellariumdata import CellariumData, CellariumDataView, TrainedModule
 
 FORMAT_VERSION = 1
 _MANIFEST = "manifest.pkl"
 _HVG_FILE = "hvg.parquet"
+_VAR_COMPUTED_FILE = "var_computed.parquet"
 _HVG_COLUMN = "highly_variable"
 _CHUNK_BYTES = 64 * 2**20  # the rows of an obsm array are copied to its file this much at a time
 
@@ -218,6 +221,9 @@ def save_session(cdata: CellariumData, path: str, overwrite: bool) -> None:
 
     obsm_keys = list(cdata.obsm)
     module_keys = list(cdata.trained_modules)
+    # the sets as they are now (they may have been changed since the data was opened), as the names of their genes
+    qc_sets = cdata.qc_feature_sets
+    names = cdata.var.index
     manifest = {
         "format_version": FORMAT_VERSION,
         "init_kwargs": init_kwargs,
@@ -226,6 +232,14 @@ def save_session(cdata: CellariumData, path: str, overwrite: bool) -> None:
         "obsm": obsm_keys,
         "trained_modules": module_keys,
         "current_embeddings": [key for key in module_keys if cdata._cached_embedding_state(key) == "current"],
+        "qc_feature_sets": {
+            "sets": {
+                name: names[feature_mask(cdata, selection, f"qc_feature_sets[{name!r}]")].astype(str).tolist()
+                for name, selection in qc_sets.items()
+            },
+            "descriptions": dict(qc_sets.descriptions),
+            "notes": dict(qc_sets.notes),
+        },
     }
 
     if target.exists() and overwrite:
@@ -234,6 +248,10 @@ def save_session(cdata: CellariumData, path: str, overwrite: bool) -> None:
     (target / "modules").mkdir()
     if cdata.obs_computed:
         cdata.save_labels(list(cdata.obs_computed), str(target / "obs_computed.parquet"))
+    if cdata.var_computed:
+        frame = pd.DataFrame({key: values.to_numpy() for key, values in cdata.var_computed.items()})
+        frame.index = cdata.var.index.astype(str)
+        frame.to_parquet(target / _VAR_COMPUTED_FILE)
     for i, key in enumerate(obsm_keys):
         _save_array(cdata.obsm[key], target / "obsm" / f"{i}.npy")
     if cdata.hvg is not None:
@@ -298,8 +316,15 @@ def load_session(
     _check_fingerprint(root, manifest["fingerprint"], str(where))
     cdata = root if manifest["root_indices"] is None else CellariumDataView(root, manifest["root_indices"])
 
+    saved_sets = manifest.get("qc_feature_sets")
+    if saved_sets is not None:
+        cdata.qc_feature_sets = QCFeatureSets(saved_sets["sets"], saved_sets["descriptions"], saved_sets["notes"])
     if (directory / "obs_computed.parquet").exists():
         cdata.load_labels(str(directory / "obs_computed.parquet"))
+    if (directory / _VAR_COMPUTED_FILE).exists():
+        frame = pd.read_parquet(directory / _VAR_COMPUTED_FILE)
+        for key in frame.columns:
+            cdata.var_computed[key] = frame[key].to_numpy()
     for i, key in enumerate(manifest["obsm"]):
         cdata.obsm[key] = np.load(directory / "obsm" / f"{i}.npy", mmap_mode="r")
     if (directory / _HVG_FILE).exists():

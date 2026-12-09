@@ -14,7 +14,8 @@ from tqdm import tqdm
 
 from cellarium.ml import CellariumPipeline
 from cellarium.ml.api._cell_ids import CELL_ID_COLUMN
-from cellarium.ml.api._view_collections import load_counts, unwrap_collection
+from cellarium.ml.api._features import feature_mask
+from cellarium.ml.api._view_collections import load_counts, load_counts_of_columns, unwrap_collection
 from cellarium.ml.api.utils import release_unused_memory
 from cellarium.ml.data import DistributedAnnDataCollection
 from cellarium.ml.models import IncrementalPCA, SingleCellVariationalInference
@@ -181,12 +182,16 @@ def to_anndata(
     collect_embeddings: bool | str | Sequence[str],
     seed: int,
     max_gb: float | None,
+    genes_included: Any = None,
 ) -> anndata.AnnData:
     """The implementation of :meth:`CellariumData.to_anndata`, which documents the arguments."""
     from cellarium.ml.api.cellariumdata import _per_cell_series
     from cellarium.ml.api.tools.geometric_sketch import geometric_sketch
 
     _check_selection_arguments(downsample_method, target_n_cells, geometric_sketch_kwargs)
+    # the features to keep (all of them by default), and the gene features, whose total is each cell's gene count
+    columns = None if genes_included is None else np.flatnonzero(feature_mask(cdata, genes_included, "genes_included"))
+    gene_columns = np.flatnonzero(cdata.gene_feature_mask)
     embedding_keys, explicit = _embedding_keys(cdata, collect_embeddings)
     kept_keys = []
     for key in embedding_keys:
@@ -256,10 +261,18 @@ def to_anndata(
         embedding_keys = [key for key in embedding_keys if cdata._cached_embedding_state(key) != "current"]
 
     selected = cdata if len(positions) == n_obs else cdata[positions]
+    gene_count_n: np.ndarray | None = None
     if x is None:
-        x = load_counts(selected.datamodule.dadc, max_bytes)
-    if x.shape[1] != len(cdata.var):
-        raise RuntimeError(f"The counts have {x.shape[1]} genes but var has {len(cdata.var)}.")
+        if columns is None or embedding_keys:
+            # the embeddings are computed from all the features, so all of them are read, and the features that are
+            # not kept are dropped once the embeddings are computed
+            x = load_counts(selected.datamodule.dadc, max_bytes)
+        else:
+            # the features that are not kept are dropped as the cells are read
+            x, gene_count_n = load_counts_of_columns(selected.datamodule.dadc, max_bytes, columns, gene_columns)
+    n_features = len(cdata.var) if gene_count_n is None else len(columns)  # type: ignore[arg-type]
+    if x.shape[1] != n_features:
+        raise RuntimeError(f"The counts have {x.shape[1]} features but {n_features} were expected.")
 
     obs = _with_schema_categories(selected.obs[list(selected.obs.columns)], selected.datamodule.dadc)
     obs[CELL_ID_COLUMN] = selected.cell_ids.to_numpy()
@@ -275,6 +288,11 @@ def to_anndata(
     var["highly_variable"] = (
         False if cdata.hvg is None else cdata.hvg.reindex(var.index).fillna(False).astype(bool).to_numpy()
     )
+    clashing = [f"computed_{key}" for key in cdata.var_computed if f"computed_{key}" in var.columns]
+    if clashing:
+        raise ValueError(f"var already has the columns {clashing}, which var_computed would be added to.")
+    for key, values in cdata.var_computed.items():
+        var[f"computed_{key}"] = values.to_numpy()
 
     obsm = {key: _obsm_value(value, positions, names) for key, value in cdata.obsm.items()}
     if embedding_keys:
@@ -287,6 +305,15 @@ def to_anndata(
                 if explicit:
                     raise
                 warnings.warn(f"The embedding of the module '{key}' could not be computed and is left out: {error}")
+        del ram
+    if columns is not None:
+        # each cell's count of all the gene features, for normalizing the counts of the features that are kept
+        if gene_count_n is None:
+            gene_count_n = np.asarray(x[:, gene_columns].sum(axis=1), dtype=np.float64).ravel()
+            x = x[:, columns]
+            x.sort_indices()
+        obs["total_count_all_genes"] = gene_count_n.astype(np.float32)
+        var = var.iloc[columns]
     adata = anndata.AnnData(X=x, obs=obs, var=var, obsm=obsm)
     # the passes over the data above leave a lot of freed memory in the heap: give it back before the caller goes on
     release_unused_memory()

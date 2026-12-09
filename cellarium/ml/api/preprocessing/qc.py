@@ -1,0 +1,75 @@
+# Copyright Contributors to the Cellarium project.
+# SPDX-License-Identifier: BSD-3-Clause
+
+import warnings
+from typing import Literal
+
+from cellarium.ml.api._data_transforms import QCRecipe, _fit_onepass_recipes, find_trained, store_qc_results
+from cellarium.ml.api._datamodule_context import check_batch_key
+from cellarium.ml.api.cellariumdata import CellariumData
+from cellarium.ml.models import QCMetrics
+
+
+def calculate_qc_metrics(
+    cdata: CellariumData,
+    batch_key: str | None = None,
+    accelerator: Literal["cpu", "mps", "cuda", "auto"] = "auto",
+) -> None:
+    """
+    Compute the quality-control metrics of the cells and of the features of the raw counts, in one pass over the
+    data (see :class:`~cellarium.ml.models.QCMetrics`).
+
+    Per cell, in ``cdata.obs_computed`` (of the gene features, unless said otherwise):
+
+    * ``total_count`` and ``n_features_nonzero``: the gene count, and the number of genes detected;
+    * ``frac_count_<name>``: the fraction of the gene count in each of the sets of genes
+      :attr:`CellariumData.qc_feature_sets` (by default ``frac_count_mt``, ``frac_count_ribo`` and ``frac_count_hb``
+      for the mitochondrial, ribosomal and hemoglobin genes that are detected from the gene names);
+    * ``max_feature_frac``: the fraction of the gene count in the gene with the most counts;
+    * ``entropy``: the entropy (in nats) of the cell's gene counts over the genes, a measure of the complexity of its
+      transcriptome, with the coverage-adjusted estimator of Chao and Shen;
+    * ``total_count_<type>`` and ``n_features_nonzero_<type>`` for each type of the features that are not genes
+      (when the data has a ``feature_type_column``), and of the CRISPR guides, ``top_guide`` (the guide with the
+      most counts), ``top_guide_count``, ``top_guide_frac`` (of the cell's guide count) and ``second_guide_count``.
+
+    Per feature, in ``cdata.var_computed``: ``total_count``, ``mean_count_per_cell``, ``n_cells_nonzero`` (the
+    number of cells in which the feature is detected), ``frac_cells_nonzero``, and with a ``batch_key``,
+    ``n_batches_nonzero_by_<batch_key>`` (the number of batches in which the feature is detected).
+
+    The metrics are computed in the first pass over the data of any api function (for example
+    :func:`~cellarium.ml.api.preprocessing.highly_variable_genes` or :func:`~cellarium.ml.api.tools.pca`), which
+    computes all the statistics that the api functions use at once. This function makes the pass if none has been
+    made, or again if the feature types or :attr:`CellariumData.qc_feature_sets` have changed since, or for a
+    ``batch_key`` that they were not computed with; otherwise it reads nothing. The fitted module is stored as
+    ``cdata.trained_modules["qc_metrics"]`` (or ``"qc_metrics_by_<batch_key>"``).
+
+    Args:
+        cdata: :class:`CellariumData` instance containing the data.
+        batch_key: The categorical ``obs`` column of the batches, for the number of batches in which each feature is
+            detected.
+        accelerator: The accelerator to use for the pass, in ["cpu", "mps", "cuda", "auto"].
+
+    Warns:
+        UserWarning: If some of the default sets of genes (mitochondrial, ribosomal, hemoglobin) were not detected.
+    """
+    if batch_key is not None:
+        check_batch_key(cdata.datamodule, batch_key)
+    notes = cdata.qc_feature_sets.notes
+    if notes:
+        missing = ", ".join(f"{name!r} ({note})" for name, note in notes.items())
+        warnings.warn(
+            f"Some of the default QC feature sets were not detected, so they have no frac_count_<name>: {missing}. "
+            "Set them with cdata.qc_feature_sets[name] = <gene names>.",
+            stacklevel=2,
+        )
+
+    recipe = QCRecipe.of(cdata, batch_key)
+    trained = find_trained(cdata, recipe)
+    expected = recipe.build_model(cdata).cell_metric_dtypes()
+    if trained is None or any(name not in cdata.obs_computed for name in expected):
+        # (the per-cell metrics are not kept in the module: they are computed again if they are not in obs_computed)
+        _fit_onepass_recipes(cdata, recipe, accelerator, key_added=None)
+        return
+    model = trained.module.model
+    assert isinstance(model, QCMetrics)
+    store_qc_results(cdata, model, batch_key)

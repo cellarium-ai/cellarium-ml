@@ -1153,6 +1153,9 @@ def _cnmf_spec(
     if cdata.hvg is None:
         warnings.warn("cdata.hvg is not set, so cNMF uses all genes. See highly_variable_genes().", stacklevel=3)
         var_names_g = cdata.datamodule.var_names_g
+        if cdata.has_non_gene_features:  # all the gene features
+            var_names_g = np.asarray(cdata.gene_feature_names)
+            cpu_transforms.append(Component(Filter, {"filter_list": var_names_g.tolist(), "ordering": True}))
     else:
         cpu_transforms.append(Component(Filter, {"filter_list": HighlyVariableGeneNames(), "ordering": True}))
         var_names_g = HighlyVariableGeneNames().resolve(cdata)

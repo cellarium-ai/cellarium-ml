@@ -14,6 +14,7 @@ from cellarium.ml.models.nmf_amortized import AmortizedOnlineNonNegativeMatrixFa
 from cellarium.ml.models.ols import StreamingOrdinaryLeastSquares
 from cellarium.ml.models.onepass_mean_var_std import OnePassMeanVarStd
 from cellarium.ml.models.probabilistic_pca import ProbabilisticPCA
+from cellarium.ml.models.qc_metrics import QCMetrics
 from cellarium.ml.models.scanvi import SCANVI
 from cellarium.ml.models.scarches import ScArches
 from cellarium.ml.models.scvi import SingleCellVariationalInference
@@ -34,6 +35,7 @@ __all__ = [
     "OnlineNonNegativeMatrixFactorization",
     "PredictMixin",
     "ProbabilisticPCA",
+    "QCMetrics",
     "TDigest",
     "TestMixin",
     "ValidateMixin",

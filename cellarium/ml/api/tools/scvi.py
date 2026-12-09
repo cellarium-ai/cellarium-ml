@@ -53,11 +53,17 @@ DEFAULT_DECODER = {
 
 
 def _select_genes(cdata: CellariumData) -> tuple[list[Filter], list[str]]:
-    """The ``cpu_transforms`` that keep the highly variable genes of ``cdata`` (if it has any), and the gene names."""
+    """
+    The ``cpu_transforms`` that keep the highly variable genes of ``cdata`` (if it has any; else its gene features, if
+    it has others too), and the gene names.
+    """
     if cdata.hvg is not None:
         var_names_g = cdata.hvg.index[cdata.hvg].tolist()
         return [Filter(filter_list=var_names_g, ordering=True)], var_names_g
     print("Warning: running on all genes since no highly variable genes are in the .hvg slot")
+    if cdata.has_non_gene_features:
+        var_names_g = cdata.gene_feature_names.tolist()
+        return [Filter(filter_list=var_names_g, ordering=True)], var_names_g
     return [], cdata.datamodule.var_names_g
 
 
