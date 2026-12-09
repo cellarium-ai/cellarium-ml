@@ -7,7 +7,7 @@ on:
 
 jobs:
   pages:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -15,9 +15,9 @@ jobs:
       pages: write
       id-token: write
     steps:
+    - uses: r-lib/actions/setup-pandoc@v2
     - name: Install dependencies
       run: |
-        sudo apt-get update && sudo apt-get install -y pandoc
         python -m pip install --upgrade pip
     - id: deployment
       uses: sphinx-notes/pages@v3
