@@ -21,6 +21,8 @@ _FALSE_COLOR = "#D3D3D3"  # light gray, for False in a boolean column
 _TRUE_COLOR = "#D62728"  # tab:red, for True in a boolean column
 _CONTINUOUS_SCALE = "Oranges"
 _CONTINUOUS_SCALE_START = 0.15  # Oranges starts almost white, which vanishes on a white background
+_LEGEND_MAX_CATEGORIES = 300  # by default, a categorical with more categories than this has no legend
+_SLIDER_SIZES = range(1, 16)  # the marker sizes of the slider, in pixels (with the initial size added)
 
 
 def _qualitative_palette() -> list[str]:
@@ -88,14 +90,13 @@ def _format_values(values: pd.Series) -> np.ndarray:
     return text
 
 
-def _categorical_colors(
+def _category_colors(
     adata: AnnData,
     color: str,
-    categories: pd.Series,
+    levels: list[Any],
     palette: Sequence[str] | Mapping[str, str] | None,
-) -> np.ndarray:
-    """The color of each cell, for the categorical ``categories`` (the missing values are light gray)."""
-    levels = list(categories.cat.categories)
+) -> list[str]:
+    """The color of each category in ``levels``, the categories of the column ``color``."""
     stored = adata.uns.get(f"{color}_colors")
     if palette is None and stored is not None and len(stored) == len(levels):
         palette = list(stored)  # the colors that scanpy stored for the categories
@@ -109,9 +110,31 @@ def _categorical_colors(
         if len(colors) == 0:
             raise ValueError("palette is empty.")
         level_colors = [colors[i % len(colors)] for i in range(len(levels))]  # repeats if there are too many categories
-    codes = categories.cat.codes.to_numpy()
-    lookup = np.array([*level_colors, _NA_COLOR], dtype=object)
-    return lookup[np.where(codes < 0, len(levels), codes)]
+    return level_colors
+
+
+def _add_size_slider(figure: "go.Figure", initial_size: float) -> None:
+    """
+    Add to ``figure`` a slider below the plot that sets the size of the markers of all its traces, starting at
+    ``initial_size``. It is a plotly slider, so it works in a notebook and in a saved HTML file alike.
+    """
+    sizes = sorted({float(s) for s in _SLIDER_SIZES} | {initial_size})
+    figure.update_layout(
+        sliders=[
+            {
+                "active": sizes.index(initial_size),
+                "currentvalue": {"prefix": "Marker size: ", "suffix": " px"},
+                "steps": [{"method": "restyle", "args": [{"marker.size": s}], "label": f"{s:g}"} for s in sizes],
+                "x": 0,
+                "len": 0.5,
+                "xanchor": "left",
+                "y": 0,
+                "yanchor": "top",
+                "pad": {"t": 50},  # below the title of the x axis
+            }
+        ],
+        margin={"b": 150},
+    )
 
 
 def embedding(
@@ -122,6 +145,8 @@ def embedding(
     components: tuple[int, int] = (0, 1),
     palette: Sequence[str] | Mapping[str, str] | None = None,
     size: float | None = None,
+    legend: bool | None = None,
+    size_slider: bool = True,
     title: str | None = None,
     width: int | None = None,
     height: int | None = 700,
@@ -132,7 +157,13 @@ def embedding(
     An interactive, zoomable scatter plot of an embedding of the cells (for example a UMAP), in the manner of
     :func:`scanpy.pl.embedding` but as a `plotly <https://plotly.com/python/>`_ figure that can be zoomed and panned,
     and whose cells show a tooltip with their metadata when hovered. It is meant for exploring (for example a sketch of
-    a large dataset): there is no legend, because a categorical, such as a cell type, may have hundreds of categories.
+    a large dataset).
+
+    A categorical ``color`` has a legend on the right, which scrolls if it is taller than the plot: click a category
+    to hide or show its cells, and double-click it to show only its cells (double-click it again to show them all).
+    Each category is then drawn as its own layer, the largest first, so that the cells of rare categories are on top.
+    By default there is no legend for more than 300 categories (see ``legend``). A slider below the plot changes the
+    size of the markers.
 
     The tooltip of a cell is titled with its value of ``color`` (in bold) and lists its values of the columns in
     ``hover_data`` below it. The name of the cell is not shown. If there is no ``color`` and no ``hover_data`` there is
@@ -155,7 +186,13 @@ def embedding(
             ``adata.uns["<color>_colors"]``, which scanpy stores, if there are any, and otherwise a long list of
             distinguishable colors that repeats if there are more categories than colors. For a boolean ``color`` the
             default is red for True and light gray for False; a list is then in the order ``[False, True]``.
-        size: The diameter of the markers, in pixels. By default it decreases with the number of cells.
+        size: The diameter of the markers, in pixels. By default it decreases with the number of cells. It is the
+            initial value of the slider, if there is one.
+        legend: Whether a categorical (or text or boolean) ``color`` has a legend. By default (``None``) it has one
+            if it has at most 300 categories (with cells). Without a legend the cells of all the categories are
+            drawn as one layer, in the order of the cells, which is faster for very many categories. A numeric
+            ``color`` has a color bar instead, whatever ``legend`` is.
+        size_slider: Whether to add a slider below the plot that changes the size of the markers.
         title: The title of the figure.
         width: The width of the figure in pixels, by default (``None``) as wide as the space it is displayed in.
         height: The height of the figure in pixels, ``None`` for the default of plotly.
@@ -229,8 +266,12 @@ def embedding(
         "hoverinfo": None if has_tooltip else "skip",
     }
 
-    marker_size = size if size is not None else float(np.clip(8 * (1000 / max(n_obs, 1)) ** 0.25, 2, 8))
+    if size is not None:
+        marker_size = float(size)
+    else:  # rounded, so that it is a round step of the slider
+        marker_size = round(float(np.clip(8 * (1000 / max(n_obs, 1)) ** 0.25, 2, 8)), 1)
     figure = go.Figure()
+    show_legend = False  # only a categorical color can have a legend
 
     def add_trace(selection: np.ndarray | slice, marker: dict[str, Any], **extra: Any) -> None:
         figure.add_trace(
@@ -240,10 +281,19 @@ def embedding(
                 mode="markers",
                 marker={"size": marker_size, **marker},
                 customdata=None if customdata is None else customdata[selection],
-                showlegend=False,
-                **hover,
-                **extra,
+                **{"showlegend": False, **hover, **extra},
             )
+        )
+
+    def add_category_trace(selection: np.ndarray, name: str, category_color: Any, rank: int) -> None:
+        # a tooltip with the color of the category as its background
+        add_trace(
+            selection,
+            {"color": category_color},
+            hoverlabel={"bgcolor": category_color},
+            name=name,
+            legendrank=rank,
+            showlegend=show_legend,
         )
 
     everything = slice(None)
@@ -254,22 +304,31 @@ def embedding(
         is_bool = pd.api.types.is_bool_dtype(values)  # also a categorical whose categories are booleans
         if is_bool and palette is None:
             palette = {False: _FALSE_COLOR, True: _TRUE_COLOR}  # type: ignore[dict-item]
-        colors = _categorical_colors(adata, color, categories, palette)  # type: ignore[arg-type]
-        if is_bool:
-            # drawn missing first, then False, then True, so that the (usually rare) True cells are on top
-            codes = categories.cat.codes.to_numpy()
-            levels = list(categories.cat.categories)
-            is_missing = codes < 0
-            is_true = (codes == levels.index(True)) if True in levels else np.zeros(n_obs, dtype=bool)
-            for selection in (is_missing, ~is_missing & ~is_true, is_true):
-                if selection.any():
-                    # a tooltip with the color of the cell as its background
-                    add_trace(
-                        selection, {"color": list(colors[selection])}, hoverlabel={"bgcolor": list(colors[selection])}
-                    )
+        levels = list(categories.cat.categories)
+        level_colors = _category_colors(adata, color, levels, palette)  # type: ignore[arg-type]
+        codes = categories.cat.codes.to_numpy()
+        is_missing = codes < 0
+        counts = np.bincount(codes[~is_missing], minlength=len(levels))
+        present = [i for i in range(len(levels)) if counts[i] > 0]
+        show_legend = len(present) <= _LEGEND_MAX_CATEGORIES if legend is None else legend
+        if is_bool or show_legend:
+            # one trace for each category, which the legend can hide: the missing values are drawn first; then, for a
+            # boolean, False and then True, so that the (usually rare) True cells are on top; otherwise the largest
+            # categories first, so that the rare ones are on top (the sort is stable: ties are in category order).
+            # The legend lists the categories in their order, and the missing values last.
+            if is_bool:
+                order = sorted(present, key=lambda i: levels[i] is True)
+            else:
+                order = sorted(present, key=lambda i: -counts[i])
+            if is_missing.any():
+                add_category_trace(is_missing, "NA", _NA_COLOR, len(levels))
+            for i in order:
+                add_category_trace(codes == i, html.escape(str(levels[i])), level_colors[i], i)
         else:
-            # a tooltip with the color of the cell as its background
-            add_trace(everything, {"color": list(colors)}, hoverlabel={"bgcolor": list(colors)})
+            # one trace in the order of the cells, with a tooltip with the color of the cell as its background
+            lookup = np.array([*level_colors, _NA_COLOR], dtype=object)
+            colors = list(lookup[np.where(is_missing, len(levels), codes)])
+            add_trace(everything, {"color": colors}, hoverlabel={"bgcolor": colors})
     else:
         numbers = values.to_numpy(dtype=float, na_value=np.nan)
         missing = np.isnan(numbers)
@@ -295,10 +354,18 @@ def embedding(
         template="plotly_white",
         width=width,
         height=height,
-        showlegend=False,
+        showlegend=show_legend,
+        # the legend scrolls if it is taller than the plot; its markers do not change with the size of the cells
+        legend=(
+            {"title": {"text": html.escape(str(color))}, "itemsizing": "constant", "yanchor": "top", "y": 1}
+            if show_legend
+            else None
+        ),
         xaxis={**axis, "title": f"{prefix}{components[0] + 1}"},
         yaxis={**axis, "title": f"{prefix}{components[1] + 1}", "scaleanchor": "x", "scaleratio": 1},
     )
+    if size_slider:
+        _add_size_slider(figure, marker_size)
     if save_html is not None:
         figure.write_html(save_path, include_plotlyjs=True, full_html=True)
     if show:
