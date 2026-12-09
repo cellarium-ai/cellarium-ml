@@ -508,11 +508,16 @@ def read_blocks(
 
 
 def _estimate(
-    collection: DistributedCollection, blocks: Sequence[tuple[int, int]], n_samples: int, sample_size: int
+    collection: DistributedCollection,
+    blocks: Sequence[tuple[int, int]],
+    n_samples: int,
+    sample_size: int,
+    columns: np.ndarray | None = None,
 ) -> tuple[float, float]:
-    """The mean number of nonzeros and the mean bytes of obs of a cell, from the first cells of blocks that are spread
-    over the collection: ``n_samples`` blocks, or (if they are smaller than ``sample_size``, as the cells of a view of
-    scattered cells in each shard are) as many as it takes for about ``n_samples * sample_size`` cells, up to 32."""
+    """The mean number of nonzeros (in the ``columns``, if given) and the mean bytes of obs of a cell, from the first
+    cells of blocks that are spread over the collection: ``n_samples`` blocks, or (if they are smaller than
+    ``sample_size``, as the cells of a view of scattered cells in each shard are) as many as it takes for about
+    ``n_samples * sample_size`` cells, up to 32."""
     sizes = np.array([min(sample_size, stop - start) for start, stop in blocks])
     wanted = int(np.ceil(n_samples * sample_size / sizes.mean()))
     n_blocks = min(len(blocks), max(n_samples, wanted), max(n_samples, 32))
@@ -521,7 +526,8 @@ def _estimate(
     for i in picks:
         start, _ = blocks[i]
         sample = collection.read(np.arange(start, start + sizes[i]))
-        nnz += _to_csr32(sample.X).nnz
+        x = _to_csr32(sample.X)
+        nnz += (x if columns is None else x[:, columns]).nnz
         obs_bytes += int(_obs_frame(sample).memory_usage(deep=True).sum())
         n_cells += int(sizes[i])
     return nnz / n_cells, obs_bytes / n_cells
@@ -535,15 +541,20 @@ def _load_counts(
     sample_size: int,
     progress: bool,
     directory: Path | None,
-) -> tuple[_Buffer, _Buffer, np.ndarray, list[pd.DataFrame]]:
+    columns: np.ndarray | None = None,
+    row_sums_of: np.ndarray | None = None,
+) -> tuple[_Buffer, _Buffer, np.ndarray, list[pd.DataFrame], np.ndarray | None]:
     """
     Read the counts of all cells of ``collection`` (one pass, in order), with the checks of memory that
     :func:`load_into_ram` describes: into the files ``data.bin`` and ``indices.bin`` of ``directory`` or, without one,
-    into arrays in memory. Returns the buffers of the values and of the column indices (cut to what was read: with a
-    directory the files are closed), the row pointers (int32), and, with a directory, the obs of each block that was
-    read.
+    into arrays in memory. Only the ``columns`` (increasing) are kept, if given: the others are dropped as each block is
+    read, so that they take no memory. Returns the buffers of the values and of the column indices (cut to what was
+    read: with a directory the files are closed), the row pointers (int32), with a directory the obs of each block that
+    was read, and the sum of each cell's counts in the columns ``row_sums_of`` (before the ``columns`` are kept), if
+    they are given.
     """
     n = len(collection)
+    row_sums = None if row_sums_of is None else np.zeros(n, dtype=np.float64)
 
     def too_big(needed: float, estimated: bool) -> MemoryError:
         return MemoryError(
@@ -553,7 +564,7 @@ def _load_counts(
         )
 
     blocks = shard_blocks(collection, chunk_size)
-    nnz_per_cell, obs_per_cell = _estimate(collection, blocks, n_samples, sample_size)
+    nnz_per_cell, obs_per_cell = _estimate(collection, blocks, n_samples, sample_size, columns)
     # a float32 value and an int32 column index per nonzero, an int32 row pointer per cell
     per_cell = nnz_per_cell * 8 + 4 + obs_per_cell
     if n * per_cell > max_bytes:
@@ -574,6 +585,11 @@ def _load_counts(
     nnz, obs_bytes, parts = 0, 0, []
     for start, stop, batch in read_blocks(collection, blocks, progress=progress, desc="Loading cells into memory"):
         x = _to_csr32(batch.X)
+        if row_sums is not None:
+            row_sums[start:stop] = np.asarray(x[:, row_sums_of].sum(axis=1), dtype=np.float64).ravel()
+        if columns is not None:
+            x = x[:, columns]
+            x.sort_indices()
         obs = _obs_frame(batch)
         if nnz + x.nnz > capacity:
             new_capacity = max(nnz + x.nnz, int(capacity * 1.25))
@@ -598,7 +614,7 @@ def _load_counts(
         raise too_big(nnz * 8, estimated=False)  # int32 column indices and row pointers cannot hold more
     data.finish(nnz)
     indices.finish(nnz)
-    return data, indices, indptr.astype(np.int32), parts
+    return data, indices, indptr.astype(np.int32), parts, row_sums
 
 
 def load_counts(
@@ -616,9 +632,45 @@ def load_counts(
     Raises:
         MemoryError: If the counts do not fit in ``max_bytes``.
     """
-    data, indices, indptr, _ = _load_counts(collection, max_bytes, chunk_size, n_samples, sample_size, progress, None)
+    data, indices, indptr, _, _ = _load_counts(
+        collection, max_bytes, chunk_size, n_samples, sample_size, progress, None
+    )
     assert data.array is not None and indices.array is not None
     return sp.csr_matrix((data.array, indices.array, indptr), shape=(len(collection), collection.n_vars))
+
+
+def load_counts_of_columns(
+    collection: DistributedCollection,
+    max_bytes: int,
+    columns: np.ndarray,
+    row_sums_of: np.ndarray,
+    chunk_size: int = 10_000,
+    n_samples: int = 5,
+    sample_size: int = 1_000,
+    progress: bool = True,
+) -> tuple[sp.csr_matrix, np.ndarray]:
+    """
+    Like :func:`load_counts`, the counts of the ``columns`` (increasing positions) of all cells of ``collection``: the
+    other columns are dropped as the cells are read, so the memory is that of the kept columns. Also returns the sum of
+    each cell's counts in the columns ``row_sums_of`` (of all the columns, before any is dropped).
+
+    Raises:
+        MemoryError: If the counts do not fit in ``max_bytes``.
+    """
+    columns = np.asarray(columns, dtype=np.int64)
+    data, indices, indptr, _, row_sums = _load_counts(
+        collection,
+        max_bytes,
+        chunk_size,
+        n_samples,
+        sample_size,
+        progress,
+        None,
+        columns=columns,
+        row_sums_of=np.asarray(row_sums_of, dtype=np.int64),
+    )
+    assert data.array is not None and indices.array is not None and row_sums is not None
+    return sp.csr_matrix((data.array, indices.array, indptr), shape=(len(collection), len(columns))), row_sums
 
 
 def _write_obs(
@@ -713,7 +765,7 @@ def load_into_ram(
     """
     directory = _new_directory(cache_dir)
     try:
-        _, _, indptr, parts = _load_counts(
+        _, _, indptr, parts, _ = _load_counts(
             collection, max_bytes, chunk_size, n_samples, sample_size, progress, directory
         )
         nnz = int(indptr[-1])

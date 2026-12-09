@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-from cellarium.ml.api.preprocessing import highly_variable_genes
+from cellarium.ml.api.preprocessing import calculate_qc_metrics, highly_variable_genes
 from cellarium.ml.api.tools import pca, scvi
 
 ALL_CELLS = np.arange(40)
@@ -55,6 +55,31 @@ def test_all_the_cells_come_with_everything_of_the_data(cdata):
     assert adata.obs["computed_flag"].tolist() == (np.arange(40) % 3 == 0).tolist()
     assert np.array_equal(adata.obs["computed_score"], np.arange(40) * 1.5)
     assert "computed_flag" not in cdata.obs.columns  # the data is left as it was
+
+
+def test_genes_included_keeps_those_features_and_the_gene_count_of_each_cell(cdata):
+    calculate_qc_metrics(cdata, accelerator="cpu")
+    detected = cdata.var_computed["n_cells_nonzero"]
+    keep = detected >= detected.median()
+
+    adata = cdata.to_anndata(genes_included=keep)
+
+    full = counts_of(cdata, ALL_CELLS)
+    assert adata.var_names.tolist() == cdata.var.index[keep.to_numpy()].tolist()
+    assert np.array_equal(adata.X.toarray(), full[:, keep.to_numpy()])
+    np.testing.assert_allclose(adata.obs["total_count_all_genes"], full.sum(1))
+    np.testing.assert_array_equal(adata.var["computed_n_cells_nonzero"], detected[keep])
+    np.testing.assert_allclose(adata.obs["computed_total_count"], full.sum(1))
+
+
+def test_genes_included_with_embeddings_embeds_with_all_the_features(cdata, trained_pca):
+    everything = cdata.to_anndata(collect_embeddings="pca")
+    adata = cdata.to_anndata(collect_embeddings="pca", genes_included=cdata.hvg)
+
+    assert adata.n_vars == int(cdata.hvg.sum())
+    np.testing.assert_allclose(adata.obsm["X_pca"], everything.obsm["X_pca"], rtol=1e-5, atol=1e-6)
+    np.testing.assert_array_equal(adata.X.toarray(), everything[:, cdata.hvg.to_numpy()].X.toarray())
+    np.testing.assert_allclose(adata.obs["total_count_all_genes"], everything.X.sum(1).A1)
 
 
 def test_without_hvg_no_gene_is_highly_variable(cdata):

@@ -4,9 +4,10 @@
 from typing import Literal
 
 import anndata
+import numpy as np
 import pandas as pd
 
-from cellarium.ml.api._data_transforms import OnePassRecipe, fit_or_reuse
+from cellarium.ml.api._data_transforms import OnePassRecipe, fit_or_reuse, for_genes
 from cellarium.ml.api._datamodule_context import check_batch_key
 from cellarium.ml.api.cellariumdata import CellariumData
 from cellarium.ml.models import OnePassMeanVarStd
@@ -61,7 +62,8 @@ def pseudobulk(
     datamodule = cdata.datamodule
     check_batch_key(datamodule, batch_key)
 
-    recipe = OnePassRecipe(normalize_total=normalize_total, log1p=log1p, batch_key=batch_key)
+    # (counts normalized by each cell's gene count are of the gene features, if the data has others too)
+    recipe = for_genes(cdata, OnePassRecipe(normalize_total=normalize_total, log1p=log1p, batch_key=batch_key))
     model = fit_or_reuse(cdata, recipe, accelerator).module.model
     assert isinstance(model, OnePassMeanVarStd)
     group_labels = datamodule.dadc.obs_categories(batch_key)
@@ -78,7 +80,7 @@ def pseudobulk(
     mean_bg_np = mean_bg.detach().cpu().numpy()
     n_cells_b = model.x_size_b.detach().cpu().numpy().astype(int)
 
-    var = cdata.var.copy()
+    var = cdata.var[cdata.var.index.isin(np.asarray(model.var_names_g))].copy()
 
     obs = pd.DataFrame({"n_cells": n_cells_b}, index=pd.Index(group_labels.astype(str), name=batch_key))
 

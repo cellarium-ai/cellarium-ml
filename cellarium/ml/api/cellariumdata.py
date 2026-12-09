@@ -34,6 +34,7 @@ from cellarium.ml.api import _sampling
 from cellarium.ml.api._cell_ids import CELL_ID_COLUMN
 from cellarium.ml.api._cell_order import warn_if_cells_are_grouped
 from cellarium.ml.api._datamodule_context import temporary_batch_keys
+from cellarium.ml.api._features import FeatureTypes, QCFeatureSets, detect_qc_feature_sets
 from cellarium.ml.api._obsm_storage import RowSubset, subset_rows
 from cellarium.ml.api._rebatch import ShardChunkDataModule, ShardChunkDataset, make_loader
 from cellarium.ml.api._view_collections import (
@@ -493,6 +494,43 @@ class ObsComputedMapping(ObsmMapping):
             merged = existing.copy()
         merged.iloc[where] = new.array
         return merged
+
+
+class VarComputedMapping(dict):
+    """
+    The values that api functions computed for each feature (see :attr:`CellariumData.var_computed`), each a
+    :class:`pandas.Series` indexed by the feature names (the index of ``var``). A value can be given as an array of one
+    entry per feature, or as a Series indexed by feature names (the features it does not have are missing).
+    """
+
+    def __init__(self, owner: "CellariumData") -> None:
+        super().__init__()
+        self._owner = owner
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        index = self._owner.var.index
+        if isinstance(value, pd.Series):
+            if value.index.equals(index):
+                series = value.copy(deep=False)
+            else:
+                if not value.index.is_unique:
+                    raise ValueError(f"The index of var_computed['{key}'] has repeated feature names.")
+                unknown = value.index.difference(index)
+                if len(unknown):
+                    raise KeyError(
+                        f"var_computed['{key}'] has {len(unknown)} names that are not features, for example "
+                        f"{unknown[:5].tolist()}."
+                    )
+                series = value.reindex(index)
+        else:
+            array = np.asarray(value)
+            if array.ndim != 1 or len(array) != len(index):
+                raise ValueError(
+                    f"var_computed['{key}'] must have one entry per feature ({len(index)}), got shape {array.shape}."
+                )
+            series = pd.Series(array, index=index)
+        series.name = key
+        super().__setitem__(key, series)
 
 
 @dataclass(frozen=True)
@@ -1188,6 +1226,52 @@ class _PositionedChunkDataset(_PositionedMixin, ShardChunkDataset):
     """The dataset of :meth:`CellariumData.predict_batches` for cells that are read a shard at a time."""
 
 
+@contextmanager
+def full_coverage_training(cdata: "CellariumData") -> Iterator[None]:
+    """
+    For the duration of the ``with`` block, make the training dataloader of ``cdata.datamodule`` read every cell of
+    the data exactly once in an epoch, with the position of each cell (in the data) as ``"row_indices_n"``: for the
+    passes that compute statistics of all the cells, and per-cell values. The cells are not shuffled, and the training
+    split (``train_size``) does not apply; in a distributed run, the replicas read disjoint cells, without the extra
+    indices that would make them read as many (see ``drop_padding_indices`` of
+    :class:`~cellarium.ml.data.IterableDistributedAnnDataCollectionDataset`). The other settings (batch size, workers,
+    the CPU transforms of the module being trained) are those of the datamodule.
+    """
+    datamodule = cdata.datamodule
+
+    def train_dataloader() -> Any:
+        by_shard = isinstance(datamodule, ShardChunkDataModule) and datamodule.reads_by_shard()
+        dataset_class = _PositionedChunkDataset if by_shard else _PositionedDataset
+        dataset = dataset_class(
+            dadc=datamodule.dadc,
+            batch_keys=datamodule.batch_keys,
+            batch_size=datamodule.batch_size,
+            iteration_strategy="cache_efficient",
+            shuffle=False,
+            drop_last_indices=False,
+            drop_incomplete_batch=False,
+            worker_seed=datamodule.worker_seed,
+            prefetch_lookahead=datamodule.prefetch_lookahead,
+            drop_padding_indices=True,
+        )
+        arguments: dict[str, Any] = dict(
+            num_workers=datamodule.num_workers,
+            collate_fn=datamodule._effective_collate_fn("train"),
+            prefetch_factor=datamodule.prefetch_factor,
+            persistent_workers=False,
+            pin_memory=datamodule.pin_memory,
+        )
+        if isinstance(dataset, ShardChunkDataset):
+            return make_loader(dataset, **arguments)
+        return make_dataloader(dataset, **arguments)
+
+    datamodule.train_dataloader = train_dataloader  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        del datamodule.train_dataloader
+
+
 def _keep_counts(batch: dict[str, Any]) -> dict[str, Any]:
     """The batch with its counts, and their gene names, also as ``"counts_ng"`` and ``"counts_var_names_g"``, which
     transforms leave as they are (see :meth:`CellariumData.predict_batches`)."""
@@ -1256,6 +1340,21 @@ class CellariumData:
     ``nexus_extract_uniform_sizes=True`` (the files of a Nexus extract all have the same size and schema) only the first
     and last files are read. Construction also checks that the obs columns that ``total_mrna_umis_column`` and
     ``obs_columns`` name exist, and that ``total_mrna_umis_column`` is numeric.
+
+    The features can be of several types (genes, antibodies, CRISPR guides, ...), given by the ``var`` column
+    ``feature_type_column`` (for example ``"feature_type"``, or Cell Ranger's ``"feature_types"``). Without one, every
+    feature is a gene. The api functions work on the gene features by default: the highly variable genes are genes,
+    PCA, scVI and cNMF use the genes when no highly variable genes are set, and the statistics of normalized counts
+    are of the genes, normalized by each cell's gene count. ``gene_feature_type`` says which types are genes (by
+    default ``"Gene Expression"``, which must then be a type), and ``guide_feature_type`` which are CRISPR guides (by
+    default ``"CRISPR Guide Capture"``, if it is a type), whose QC metrics include the guide with the most counts in
+    each cell.
+
+    ``qc_feature_sets`` are the sets of genes whose fraction of each cell's gene count the QC metrics report (see
+    :func:`~cellarium.ml.api.preprocessing.calculate_qc_metrics`): a dict of a name to the genes (selected as in
+    ``genes_included`` of :func:`~cellarium.ml.api.preprocessing.highly_variable_genes`, for example a list of names).
+    By default (``None``) the mitochondrial (``"mt"``), ribosomal (``"ribo"``) and hemoglobin (``"hb"``) genes are
+    detected from the gene names (see :attr:`qc_feature_sets`).
     """
 
     def __init__(
@@ -1276,6 +1375,10 @@ class CellariumData:
         var_names_make_unique: bool = False,
         var_names_strip_ensembl_version: bool = False,
         max_gb: float | None = None,
+        feature_type_column: str | None = None,
+        gene_feature_type: str | Sequence[str] | None = None,
+        guide_feature_type: str | Sequence[str] | None = None,
+        qc_feature_sets: dict[str, Any] | None = None,
     ):
         if (h5ad_paths is None) == (deltacells_uri is None):
             raise ValueError("Provide exactly one of h5ad_paths and deltacells_uri.")
@@ -1340,6 +1443,14 @@ class CellariumData:
                 _check_var_names_unique(
                     self._datamodule.dadc.var, self._var.index, anndatafield.key, var_names_strip_ensembl_version
                 )
+        self._set_feature_types(
+            FeatureTypes.resolve(self._var, feature_type_column, gene_feature_type, guide_feature_type)
+        )
+        self._qc_feature_sets = (
+            detect_qc_feature_sets(self._var, self._gene_feature_mask)
+            if qc_feature_sets is None
+            else QCFeatureSets(qc_feature_sets)
+        )
         self._init_state()
         # lineage: a root is the data that views are taken from (see `CellariumDataView`)
         self._parent: CellariumData | None = None
@@ -1351,6 +1462,8 @@ class CellariumData:
         self._obsm = ObsmMapping(n_obs=self._datamodule.dadc)
         self._obs_computed = ObsComputedMapping(n_obs=self._datamodule.dadc, owner=self)
         self._trained_modules = TrainedModulesMapping()
+        # per-feature values depend on the cells they were computed from, so a view starts without them
+        self._var_computed = VarComputedMapping(self)
         self._hvg: pd.Series | None = None
         # the obsm entries that cml.tl.embed made, with the trained module and the array it made each from
         self._embedding_sources: dict[str, tuple[TrainedModule, Any]] = {}
@@ -1605,6 +1718,7 @@ class CellariumData:
         collect_embeddings: bool | str | Sequence[str] = True,
         seed: int = 0,
         max_gb: float | None = None,
+        genes_included: Any = None,
     ) -> anndata.AnnData:
         """
         Read these cells into memory as an :class:`~anndata.AnnData`, to continue the analysis with scanpy. This is
@@ -1613,8 +1727,10 @@ class CellariumData:
 
         The AnnData has the raw counts as ``X`` (a float32 CSR matrix), the cells in the order of the data, and
 
-        * ``obs``: all the ``obs`` columns, and the entries of ``obs_computed`` as columns ``computed_<key>``,
-        * ``var``: the ``var`` and a boolean ``highly_variable`` column (``False`` if ``hvg`` has not been set),
+        * ``obs``: all the ``obs`` columns, and the entries of ``obs_computed`` as columns ``computed_<key>`` (and,
+          with ``genes_included``, ``total_count_all_genes``, see below),
+        * ``var``: the ``var``, a boolean ``highly_variable`` column (``False`` if ``hvg`` has not been set), and the
+          entries of ``var_computed`` as columns ``computed_<key>``,
         * ``obsm``: the entries of ``obsm``, and the embeddings by trained modules (see ``collect_embeddings``) as
           ``X_<key>``, where ``key`` is the key of the module in ``trained_modules`` (for example ``X_pca``).
 
@@ -1649,6 +1765,14 @@ class CellariumData:
                 :attr:`max_gb` of this data (half of the memory that is available, unless set). Nothing is read if the
                 cells would not fit. It does not apply to the cells of a geometric sketch, which the sketch has read
                 already.
+            genes_included: The features to keep (all of them by default): a boolean mask over the features (an
+                array, or a boolean Series indexed by feature names, such as :attr:`hvg` or
+                ``cdata.var_computed["n_cells_nonzero"] >= 10``), feature names, or the name of a boolean column of
+                ``var`` or ``var_computed``. The other
+                features are dropped as the cells are read, so they take no memory, unless embeddings are computed
+                from the cells (which needs all the features): then they are dropped once the embeddings are computed.
+                Each cell's count of all the gene features (before any is dropped) is kept as
+                ``obs["total_count_all_genes"]``, for normalizing the counts of the features that are kept.
 
         Raises:
             ValueError: If the arguments do not fit together (for example a ``target_n_cells`` without a
@@ -1658,7 +1782,14 @@ class CellariumData:
         from cellarium.ml.api._to_anndata import to_anndata
 
         return to_anndata(
-            self, downsample_method, target_n_cells, geometric_sketch_kwargs, collect_embeddings, seed, max_gb
+            self,
+            downsample_method,
+            target_n_cells,
+            geometric_sketch_kwargs,
+            collect_embeddings,
+            seed,
+            max_gb,
+            genes_included=genes_included,
         )
 
     def update_labels_from_anndata(
@@ -1763,8 +1894,9 @@ class CellariumData:
         :meth:`load`, possibly in another session.
 
         The cell counts are not copied: the directory holds the arguments that this data was made with (the paths of
-        the files, or the deltacells dataset), what identifies its cells, ``obs_computed``, ``obsm``, ``hvg`` and
-        ``trained_modules`` (each module as a Lightning checkpoint, with its training history). A view is saved with
+        the files, or the deltacells dataset), what identifies its cells, ``obs_computed``, ``var_computed``, ``obsm``,
+        ``hvg``, the ``qc_feature_sets`` (as they are now, as the names of their genes) and ``trained_modules`` (each
+        module as a Lightning checkpoint, with its training history). A view is saved with
         the data it was taken from (its :attr:`root`) and the positions of its cells in it; the ``obsm``,
         ``obs_computed``, ``hvg`` and ``trained_modules`` of the root are not saved. The statistics that api functions
         fit and reuse (such as ``trained_modules["onepass_raw"]``) are trained modules, so they are saved and are
@@ -2144,7 +2276,55 @@ class CellariumData:
 
     @property
     def var(self) -> pd.DataFrame:
+        """The features, as the data has them (see :attr:`var_computed` for what api functions computed for them)."""
         return self._var
+
+    @property
+    def var_computed(self) -> VarComputedMapping:
+        """
+        Per-feature values computed by api functions (e.g. ``"n_cells_nonzero"`` from the QC metrics), each a
+        :class:`pandas.Series` indexed by the feature names. They are of the cells they were computed from, so a view
+        starts without them.
+        """
+        return self._var_computed
+
+    def _set_feature_types(self, feature_types: FeatureTypes) -> None:
+        self._feature_types = feature_types
+        self._gene_feature_mask = feature_types.gene_mask(self._var)
+        self._gene_feature_mask.flags.writeable = False
+
+    @property
+    def feature_types(self) -> FeatureTypes:
+        """Which features are genes and which are CRISPR guides (see the constructor's ``feature_type_column``)."""
+        return self._feature_types
+
+    @property
+    def gene_feature_mask(self) -> np.ndarray:
+        """Whether each feature (of ``var``) is a gene: all of them, unless the data has a ``feature_type_column``."""
+        return self._gene_feature_mask
+
+    @property
+    def gene_feature_names(self) -> pd.Index:
+        """The names of the gene features, in the order of ``var``."""
+        return self._var.index[self._gene_feature_mask]
+
+    @property
+    def has_non_gene_features(self) -> bool:
+        """Whether some features are not genes (antibodies, guides, ...)."""
+        return not bool(self._gene_feature_mask.all())
+
+    @property
+    def qc_feature_sets(self) -> QCFeatureSets:
+        """
+        The sets of genes whose fraction of each cell's gene count the QC metrics report, keyed by name (the metric
+        of the set ``"mt"`` is ``obs_computed["frac_count_mt"]``). Its repr says how each was found. Add, replace or
+        delete sets as in a dict, or assign a dict.
+        """
+        return self._qc_feature_sets
+
+    @qc_feature_sets.setter
+    def qc_feature_sets(self, value: dict[str, Any]) -> None:
+        self._qc_feature_sets = value.copy() if isinstance(value, QCFeatureSets) else QCFeatureSets(value)
 
     @property
     def obs(self) -> LazyObs | DeltaCellsLazyObs | ViewLazyObs:
@@ -2459,6 +2639,7 @@ class CellariumData:
             f"shape [{len(self._datamodule.dadc)}, {len(self._var)}], "
             f"obsm keys: {list(self._obsm.keys())}, "
             f"obs_computed keys: {list(self._obs_computed.keys())}, "
+            f"var_computed keys: {list(self._var_computed.keys())}, "
             f"hvg_set={self._hvg is not None})"
         ]
         if self._parent is not None:
@@ -2477,10 +2658,11 @@ class CellariumDataView(CellariumData):
     epoch over a view still reads every shard that holds one of its cells, but only the cells of the view are
     converted and passed on to the model.
 
-    A view has its own, view-sized ``obs`` (reading from the root's), ``obsm``, ``obs_computed``, ``hvg``,
-    and ``trained_modules`` (the statistics that api functions fit included), so models trained on a view do not
-    touch the parent's. ``obsm`` and ``obs_computed`` start as copies of the parent's, restricted to the cells of
-    the view; the rest starts empty (the parent's HVGs and trained modules were fit to other cells). To use a module
+    A view has its own, view-sized ``obs`` (reading from the root's), ``obsm``, ``obs_computed``, ``var_computed``,
+    ``hvg``, and ``trained_modules`` (the statistics that api functions fit included), so models trained on a view do
+    not touch the parent's. ``obsm`` and ``obs_computed`` start as copies of the parent's, restricted to the cells of
+    the view; the rest starts empty (the parent's per-feature values, HVGs and trained modules were fit to other
+    cells). The feature types and ``qc_feature_sets`` are the parent's. To use a module
     trained on the parent anyway, assign it explicitly:
     ``view.trained_modules["scvi"] = parent.trained_modules["scvi"]``. The datamodule has the settings that the
     parent's had when the view was made.
@@ -2530,6 +2712,8 @@ class CellariumDataView(CellariumData):
         )
         self._obs = ViewLazyObs(self._root.obs, self._root_indices)  # type: ignore[arg-type]
         self._var = parent.var.copy()
+        self._set_feature_types(parent.feature_types)
+        self._qc_feature_sets = parent.qc_feature_sets.copy()
         self.max_gb = parent.max_gb
         self._init_state()
         # entries on disk stay there, as a lazy view of the parent's file, if the view's rows do not fit in memory

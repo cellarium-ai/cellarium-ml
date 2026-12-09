@@ -3,5 +3,6 @@
 
 from cellarium.ml.api.preprocessing.hvg import highly_variable_genes
 from cellarium.ml.api.preprocessing.pseudobulk import pseudobulk
+from cellarium.ml.api.preprocessing.qc import calculate_qc_metrics
 
-__all__ = ["highly_variable_genes", "pseudobulk"]
+__all__ = ["calculate_qc_metrics", "highly_variable_genes", "pseudobulk"]

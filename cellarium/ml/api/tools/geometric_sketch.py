@@ -322,13 +322,20 @@ def _geometric_sketch(
                 raise ValueError("n_pcs can only be specified if the embedding module's model is IncrementalPCA.")
 
     if embedding_module is None:
-        embedding_var_names_g = datamodule.var_names_g if cdata.hvg is None else np.asarray(cdata.hvg.index[cdata.hvg])
+        # the highly variable genes, or else the gene features (all the features, unless the data has others too)
+        if cdata.hvg is not None:
+            embedding_var_names_g = np.asarray(cdata.hvg.index[cdata.hvg])
+        elif cdata.has_non_gene_features:
+            embedding_var_names_g = np.asarray(cdata.gene_feature_names)
+        else:
+            embedding_var_names_g = datamodule.var_names_g
+        restrict = cdata.hvg is not None or cdata.has_non_gene_features
         # the projection is drawn from the global torch RNG: seed it for this, and leave the RNG as it was
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
             embedding_module = CellariumModule(
                 cpu_transforms=(
-                    [] if cdata.hvg is None else [Filter(filter_list=cdata.hvg.index[cdata.hvg], ordering=True)]
+                    [Filter(filter_list=embedding_var_names_g.tolist(), ordering=True)] if restrict else []
                 ),
                 transforms=[
                     Densify(),

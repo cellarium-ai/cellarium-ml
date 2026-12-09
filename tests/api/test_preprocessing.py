@@ -16,6 +16,7 @@ from cellarium.ml.api._data_transforms import (
     NORMALIZED_LOG1P,
     RAW_COUNTS,
     OnePassRecipe,
+    QCRecipe,
     SeuratV3Recipe,
     fit_or_reuse,
 )
@@ -48,7 +49,7 @@ def test_highly_variable_genes_seurat_sets_hvg_and_returns_df(cdata):
 
 
 # the statistics of the api functions, which the first pass over the data computes
-DEFAULT_STATISTICS = {"onepass_raw", "onepass_norm1e4", "onepass_norm1e4_log1p"}
+DEFAULT_STATISTICS = {"onepass_raw", "onepass_norm1e4", "onepass_norm1e4_log1p", "qc_metrics"}
 
 
 @pytest.mark.parametrize("flavor", ["seurat_v3", "kotliar"])
@@ -132,6 +133,66 @@ def test_highly_variable_genes_seurat_matches_scanpy(cdata, batch_key):
         assert set(hvg_df.index[hvg_df["highly_variable"]]) == set(adata.var_names[adata.var["highly_variable"]])
 
 
+# --- genes_included ---------------------------------------------------------------------------------
+
+
+def _most_expressed(adata: ad.AnnData, n: int = 20) -> list[str]:
+    """The ``n`` genes with the most counts, in the order of the genes."""
+    totals = np.asarray(adata.X.sum(0)).ravel()
+    return adata.var_names[totals >= np.sort(totals)[-n]].tolist()
+
+
+@pytest.mark.parametrize("batch_key", [None, "cell_type"])
+def test_highly_variable_genes_seurat_v3_of_genes_included_matches_scanpy_on_those_genes(cdata, fits, batch_key):
+    adata = _read_counts(cdata)
+    kept = _most_expressed(adata)
+    expected = adata[:, kept].copy()
+    sc.pp.highly_variable_genes(expected, flavor="seurat_v3", n_top_genes=5, batch_key=batch_key)
+
+    hvg_df = highly_variable_genes(
+        cdata, n_top_genes=5, flavor="seurat_v3", batch_key=batch_key, genes_included=kept, accelerator="cpu"
+    )
+
+    assert hvg_df.index.tolist() == cdata.var.index.tolist()
+    np.testing.assert_allclose(hvg_df.loc[kept, "variances_norm"], expected.var["variances_norm"], rtol=1e-4)
+    assert set(hvg_df.index[hvg_df["highly_variable"]]) == set(expected.var_names[expected.var["highly_variable"]])
+    excluded = ~hvg_df.index.isin(kept)
+    assert hvg_df.loc[excluded, "variances_norm"].isna().all() and not hvg_df.loc[excluded, "highly_variable"].any()
+    # the first epoch is the statistics of the raw counts, of all the genes; the second is of the genes included
+    assert fits[-1] == [SeuratV3Recipe(batch_key=batch_key, genes_included=tuple(kept))]
+
+
+@pytest.mark.parametrize("batch_key", [None, "cell_type"])
+def test_highly_variable_genes_seurat_of_genes_included_selects_from_their_statistics(cdata, fits, batch_key):
+    adata = _read_counts(cdata)
+    kept = _most_expressed(adata)
+    sc.pp.normalize_total(adata, target_sum=10_000)
+    sc.pp.log1p(adata)
+    expected = adata[:, kept].copy()
+    sc.pp.highly_variable_genes(expected, flavor="seurat", n_top_genes=5, batch_key=batch_key)
+
+    # given as a mask (a boolean Series indexed by the genes)
+    mask = pd.Series(cdata.var.index.isin(kept), index=cdata.var.index)
+    hvg_df = highly_variable_genes(
+        cdata, n_top_genes=5, flavor="seurat", batch_key=batch_key, genes_included=mask, accelerator="cpu"
+    )
+
+    np.testing.assert_allclose(
+        hvg_df.loc[kept, "dispersions_norm"], expected.var["dispersions_norm"], rtol=1e-3, atol=1e-4
+    )
+    if batch_key is None:
+        assert set(hvg_df.index[hvg_df["highly_variable"]]) == set(expected.var_names[expected.var["highly_variable"]])
+    assert not hvg_df.loc[~mask, "highly_variable"].any()
+    assert len(fits) == 1  # the statistics of all the genes serve: one pass
+
+
+def test_highly_variable_genes_genes_included_must_select_genes(cdata):
+    with pytest.raises(KeyError, match="not features"):
+        highly_variable_genes(cdata, genes_included=["gene0", "not_a_gene"], accelerator="cpu")
+    with pytest.raises(KeyError, match="neither a var column nor a var_computed entry"):
+        highly_variable_genes(cdata, genes_included="no_such_column", accelerator="cpu")
+
+
 # --- fits are reused ----------------------------------------------------------------------------
 
 
@@ -175,7 +236,8 @@ def test_highly_variable_genes_seurat_v3_reused_for_other_n_top_genes_but_exact_
     df_10 = highly_variable_genes(cdata, n_top_genes=10, flavor="seurat_v3", accelerator="cpu")
     df_5 = highly_variable_genes(cdata, n_top_genes=5, flavor="seurat_v3", accelerator="cpu")
     # the statistics of the raw counts (with the other default statistics), then the second epoch of seurat_v3
-    assert fits == [[RAW_COUNTS, NORMALIZED, NORMALIZED_LOG1P], [SeuratV3Recipe()]]
+    # (the synthetic genes are not human or mouse genes: the QC metrics have no sets of genes)
+    assert fits == [[RAW_COUNTS, NORMALIZED, NORMALIZED_LOG1P, QCRecipe()], [SeuratV3Recipe()]]
     assert df_10["highly_variable"].sum() == 10
     assert df_5["highly_variable"].sum() == 5
 
@@ -196,7 +258,9 @@ def test_highly_variable_genes_seurat_v3_after_cnmf_statistics_reads_the_data_on
     trainer = pl.Trainer(accelerator="cpu", devices=1, max_epochs=2, logger=False, enable_checkpointing=False)
     trainer.fit(module, cdata.datamodule)
     two_epochs_df = model._compute_hvg_df(n_top_genes=10)
-    pd.testing.assert_frame_equal(reused_df, two_epochs_df, rtol=1e-6, atol=1e-9)
+    # (the model's table is sorted by rank; the api's has the genes in the order of var)
+    assert list(reused_df.index) == list(cdata.var.index)
+    pd.testing.assert_frame_equal(reused_df, two_epochs_df.reindex(reused_df.index), rtol=1e-6, atol=1e-9)
 
 
 @pytest.mark.parametrize(

@@ -1,15 +1,48 @@
 # Copyright Contributors to the Cellarium project.
 # SPDX-License-Identifier: BSD-3-Clause
 
-from typing import Literal
+from typing import Any, Literal
 
+import numpy as np
 import pandas as pd
+import torch
 
-from cellarium.ml.api._data_transforms import OnePassRecipe, SeuratV3Recipe, fit_or_reuse
+from cellarium.ml.api._data_transforms import OnePassRecipe, SeuratV3Recipe, fit_or_reuse, for_genes
 from cellarium.ml.api._datamodule_context import check_batch_key
+from cellarium.ml.api._features import feature_mask
 from cellarium.ml.api.cellariumdata import CellariumData
 from cellarium.ml.models import HVGSeuratV3, OnePassMeanVarStd
 from cellarium.ml.preprocessing import kotliar_compute_highly_variable_genes, seurat_compute_highly_variable_genes
+
+
+def _included_genes(cdata: CellariumData, genes_included: Any) -> np.ndarray:
+    """The genes to select from (a mask over ``cdata.var``): ``genes_included``, or all the gene features."""
+    is_gene = cdata.gene_feature_mask
+    if genes_included is None:
+        return is_gene.copy()
+    included = feature_mask(cdata, genes_included, "genes_included")
+    if (included & ~is_gene).any():
+        raise ValueError(
+            f"genes_included has features that are not genes, for example "
+            f"{cdata.var.index[included & ~is_gene][:5].tolist()} (see the feature_type_column of CellariumData)."
+        )
+    return included
+
+
+def _aligned_to_features(hvg_df: pd.DataFrame, names: pd.Index) -> pd.DataFrame:
+    """
+    ``hvg_df`` (of some of the features) with a row for each of the features ``names``, in their order: the features
+    that it does not have are not highly variable, are highly variable in no batch, and have missing statistics.
+    """
+    if hvg_df.index.equals(names):
+        return hvg_df
+    aligned = hvg_df.reindex(names)
+    for column, dtype in hvg_df.dtypes.items():
+        if pd.api.types.is_bool_dtype(dtype):
+            aligned[column] = aligned[column].fillna(False).astype(bool)
+        elif column == "highly_variable_nbatches":
+            aligned[column] = aligned[column].fillna(0).astype(dtype)
+    return aligned
 
 
 def highly_variable_genes(
@@ -22,6 +55,7 @@ def highly_variable_genes(
     target_count: int = 10_000,
     key_added: str | None = None,
     accelerator: Literal["cpu", "mps", "cuda", "auto"] = "auto",
+    genes_included: Any = None,
 ) -> pd.DataFrame:
     """
     Compute highly variable genes using the specified flavor.
@@ -43,11 +77,21 @@ def highly_variable_genes(
         normalize_total: Whether to normalize total counts before computing HVGs.
         target_count: The target count for normalization.
         accelerator: The accelerator to use for training the module, in ["cpu", "mps", "cuda", "auto"].
+        genes_included: The genes to select from, as if the others were not in the data, for example to leave out
+            the genes that are detected in few cells: a boolean mask over the features (an array, or a boolean
+            Series indexed by feature names, such as ``cdata.var_computed["n_cells_nonzero"] >= 10`` after
+            :func:`~cellarium.ml.api.preprocessing.calculate_qc_metrics`), feature names, or the name of a boolean
+            column of ``var`` or ``var_computed``. They must be gene features. All the gene features by default (all
+            the features, unless the data has a ``feature_type_column``). For ``"seurat"`` and ``"kotliar"``, the
+            genes are selected from by their statistics, which need no other pass over the data; for
+            ``"seurat_v3"``, the LOESS fit is of these genes, and its second epoch (a pass over the data) is
+            computed for each set of genes.
 
     NOTE: sets the :attr:`hvg` property of the datamodule with the boolean mask of highly variable genes.
 
     Returns:
-        A :class:`pandas.DataFrame` with the highly variable genes.
+        A :class:`pandas.DataFrame` with the highly variable genes, with a row for each feature of ``cdata.var``, in
+        its order: the features that are not included are not highly variable, and have missing statistics.
 
     Note:
         The trained models are the statistics of the data, not of the flavor or ``n_top_genes``: a model already
@@ -56,7 +100,11 @@ def highly_variable_genes(
         first of the two epochs of ``"seurat_v3"`` is the mean and variance of the raw counts
         (``trained_modules["onepass_raw"]``, which :func:`~cellarium.ml.api.tools.cnmf` also uses): if that is
         already computed, ``"seurat_v3"`` reads the data once. A pass that computes a mean and variance computes
-        those that other api functions use, too (see :func:`~cellarium.ml.api.preprocessing.pseudobulk`).
+        those that other api functions use, too (see :func:`~cellarium.ml.api.preprocessing.pseudobulk`), and the
+        QC metrics (see :func:`~cellarium.ml.api.preprocessing.calculate_qc_metrics`).
+
+        When the data has features that are not genes, the statistics of the normalized counts of ``"seurat"`` and
+        ``"kotliar"`` are of the genes, normalized by each cell's gene count.
 
         When ``batch_key`` is given, temporarily mutates ``cdata.datamodule`` (injecting a
         ``"batch_index_n"`` batch key and restricting ``obs_columns_to_validate`` to ``batch_key``)
@@ -74,50 +122,68 @@ def highly_variable_genes(
         )
     if batch_key is not None:
         check_batch_key(datamodule, batch_key)
+    names = cdata.var.index
+    included = _included_genes(cdata, genes_included)
 
     if flavor == "seurat_v3":
+        genes = None if included.all() else tuple(names[included].astype(str))
         trained = fit_or_reuse(
-            cdata, SeuratV3Recipe(batch_key=batch_key), accelerator, key_added=key_added, n_top_genes=n_top_genes
+            cdata,
+            SeuratV3Recipe(batch_key=batch_key, genes_included=genes),
+            accelerator,
+            key_added=key_added,
+            n_top_genes=n_top_genes,
         )
         model = trained.module.model
         assert isinstance(model, HVGSeuratV3)
         hvg_df = model._compute_hvg_df(n_top_genes=n_top_genes)
     else:
-        onepass = OnePassRecipe(
-            batch_key=batch_key,
-            log1p=log1p,
-            normalize_total=normalize_total,
-            target_count=target_count,
+        onepass = for_genes(
+            cdata,
+            OnePassRecipe(
+                batch_key=batch_key,
+                log1p=log1p,
+                normalize_total=normalize_total,
+                target_count=target_count,
+            ),
         )
         trained = fit_or_reuse(cdata, onepass, accelerator, key_added=key_added)
         model = trained.module.model
         assert isinstance(model, OnePassMeanVarStd)
+        # the genes of the statistics (the gene features, or all the features) that are included
+        model_names = np.asarray(model.var_names_g)
+        keep = pd.Index(model_names.astype(str)).isin(names[included].astype(str))
+        keep_t = torch.as_tensor(keep)
+        var_names_g = model_names[keep]
         if flavor == "seurat":
             # go by the batch_key asked for: a module fit with batches also serves a call without
             if batch_key is None:
                 hvg_df = seurat_compute_highly_variable_genes(
-                    var_names_g=datamodule.var_names_g,
-                    mean_g=model.mean_g,
-                    var_g=model.var_g,
+                    var_names_g=var_names_g,
+                    mean_g=model.mean_g[keep_t],
+                    var_g=model.var_g[keep_t],
                     n_top_genes=n_top_genes,
                 )
             else:
                 hvg_df = seurat_compute_highly_variable_genes(
-                    var_names_g=datamodule.var_names_g,
-                    mean_g=model.mean_g,
-                    var_g=model.var_g,
+                    var_names_g=var_names_g,
+                    mean_g=model.mean_g[keep_t],
+                    var_g=model.var_g[keep_t],
                     n_top_genes=n_top_genes,
-                    batch_mean_bg=model.batch_mean_bg,
-                    batch_var_bg=model.batch_var_bg,
+                    batch_mean_bg=model.batch_mean_bg[:, keep_t],
+                    batch_var_bg=model.batch_var_bg[:, keep_t],
                     batch_ids=[str(category) for category in datamodule.dadc.obs_categories(batch_key)],
                 )
         else:
             hvg_df = kotliar_compute_highly_variable_genes(
-                var_names_g=datamodule.var_names_g,
-                mean_g=model.mean_g,
-                var_g=model.var_g,
+                var_names_g=var_names_g,
+                mean_g=model.mean_g[keep_t],
+                var_g=model.var_g[keep_t],
                 n_top_genes=n_top_genes,
             )
+        hvg_df.index = names[names.astype(str).isin(var_names_g.astype(str))]
+
+    hvg_df = _aligned_to_features(hvg_df, names)
 
     # set the hvg property of CellariumData instance
     cdata.hvg = hvg_df["highly_variable"]
