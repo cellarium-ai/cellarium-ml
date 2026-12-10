@@ -171,11 +171,16 @@ class OnePassMeanVarStd(CellariumModel):
     as scanpy (and R) compute them. A batch of one cell has variance 0, and a batch without cells a ``NaN`` mean and
     variance.
 
-    The model keeps, for each batch, the cell count, the mean and ``M2``. Each minibatch's own count, mean and ``M2``
-    (from the deviations from its own mean) are merged into them exactly, with the parallel algorithm of Chan et al.;
-    so are the statistics of the processes of a multi-process (DDP) run at the end of the epoch, so that every
-    process has those of all the cells. No sum of squares is ever taken of values far from their mean, so the
-    variance does not lose precision.
+    The model keeps, for each batch, the cell count, the sum of the values and ``M2`` (the mean is the sum over the
+    count). Each minibatch's own count, sum and ``M2`` (from the deviations from its own mean) are merged into them
+    exactly, with the parallel algorithm of Chan et al.; so are the statistics of the processes of a multi-process
+    (DDP) run at the end of the epoch, so that every process has those of all the cells. No sum of squares is ever
+    taken of values far from their mean, so the variance does not lose precision. The sums of integer counts are
+    exact (in float64, up to ``2**53``; in float32, up to ``2**24``).
+
+    With ``variance=False`` only the counts and the sums are kept (half the memory): the means can be read, the
+    variances cannot. The entries of a sparse ``x_ng`` are then added straight into the sums, with no per-minibatch
+    arrays of the batches it has, which suits many batches (such as the groups of a pseudobulk).
 
     ``x_ng`` can be dense, or sparse (a CSR or COO tensor, as from
     :func:`~cellarium.ml.utilities.data.to_torch_sparse_csr`, with no :class:`~cellarium.ml.transforms.Densify` in
@@ -198,6 +203,7 @@ class OnePassMeanVarStd(CellariumModel):
             the mean and variance for each gene. If None, no CSV will be saved.
         accumulator_dtype: The dtype of the accumulators, ``"float64"`` (default) or ``"float32"``. Use
             ``"float32"`` on devices without float64 support (MPS).
+        variance: Whether to keep ``M2``, for the variances.
     """
 
     accepts_sparse_x_ng = True
@@ -208,6 +214,7 @@ class OnePassMeanVarStd(CellariumModel):
         n_batch: int = 1,
         output_path: str | None = "onepass_mean_var_std_output.csv",
         accumulator_dtype: Literal["float32", "float64"] = "float64",
+        variance: bool = True,
     ) -> None:
         super().__init__()
         if accumulator_dtype not in _ACCUMULATOR_DTYPES:
@@ -220,16 +227,17 @@ class OnePassMeanVarStd(CellariumModel):
         if (self.output_path is not None) and not self.output_path.endswith(".csv"):
             raise ValueError("OnePassMeanVarStd output_path must end with .csv")
         self.accumulator_dtype = accumulator_dtype
+        self.variance = variance
         dtype = getattr(torch, accumulator_dtype)
 
-        # per batch: the cell count (int64, so that it stays exact past 2**24 cells), the mean, and the sum of squared
-        # deviations from the mean
+        # per batch: the cell count (int64, so that it stays exact past 2**24 cells), the sum, and (with variance) the
+        # sum of squared deviations from the mean
         self.x_size_b: torch.Tensor
-        self.x_mean_bg: torch.Tensor
-        self.x_m2_bg: torch.Tensor
+        self.x_sum_bg: torch.Tensor
+        self.x_m2_bg: torch.Tensor | None
         self.register_buffer("x_size_b", torch.empty(n_batch, dtype=torch.int64))
-        self.register_buffer("x_mean_bg", torch.empty(n_batch, n_vars, dtype=dtype))
-        self.register_buffer("x_m2_bg", torch.empty(n_batch, n_vars, dtype=dtype))
+        self.register_buffer("x_sum_bg", torch.empty(n_batch, n_vars, dtype=dtype))
+        self.register_buffer("x_m2_bg", torch.empty(n_batch, n_vars, dtype=dtype) if variance else None)
         self.format_check = SparseFormatCheck(type(self).__name__)
 
         self._dummy_param = torch.nn.Parameter(torch.empty(()))
@@ -237,10 +245,38 @@ class OnePassMeanVarStd(CellariumModel):
 
     def reset_parameters(self) -> None:
         self.x_size_b.zero_()
-        self.x_mean_bg.zero_()
-        self.x_m2_bg.zero_()
+        self.x_sum_bg.zero_()
+        if self.x_m2_bg is not None:
+            self.x_m2_bg.zero_()
         self.format_check.reset()
         self._dummy_param.data.zero_()
+
+    def __setstate__(self, state: dict) -> None:
+        # a model pickled when the means were kept rather than the sums (the meta-device copy in the hyperparameters of
+        # an older checkpoint): its state dict is converted by _load_from_state_dict
+        buffers = state.get("_buffers", {})
+        if "x_mean_bg" in buffers:
+            buffers["x_sum_bg"] = buffers.pop("x_mean_bg")
+        state.setdefault("variance", True)
+        super().__setstate__(state)
+
+    def _load_from_state_dict(self, state_dict: dict, prefix: str, *args, **kwargs) -> None:
+        mean_key = prefix + "x_mean_bg"
+        if mean_key in state_dict:  # an older checkpoint, of the means: the sums are the means times the counts
+            mean_bg = state_dict.pop(mean_key)
+            n_b1 = state_dict[prefix + "x_size_b"].unsqueeze(1).to(mean_bg.dtype)
+            state_dict[prefix + "x_sum_bg"] = mean_bg * n_b1
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    @property
+    def x_mean_bg(self) -> torch.Tensor:
+        """The mean of each batch, in the precision of the accumulators (0 for a batch without cells)."""
+        return self.x_sum_bg / self.x_size_b.clamp(min=1).unsqueeze(1).to(self.x_sum_bg.dtype)
+
+    def _m2(self) -> torch.Tensor:
+        if self.x_m2_bg is None:
+            raise ValueError("This OnePassMeanVarStd was fit with variance=False, so it has no variances.")
+        return self.x_m2_bg
 
     def forward(
         self,
@@ -261,29 +297,48 @@ class OnePassMeanVarStd(CellariumModel):
         assert_arrays_equal("var_names_g", var_names_g, "var_names_g", self.var_names_g)
         if x_ng.shape[0] == 0:
             return {}
+        if not self.variance:
+            self._add_sums(x_ng, batch_index_n)
+            return {}
 
-        chunk = GroupedMinibatch(x_ng, batch_index_n, self.n_batch, self.x_mean_bg.dtype, self.format_check)
-        mean_pg = chunk.sum_pg(chunk.values) / chunk.n_p1
+        chunk = GroupedMinibatch(x_ng, batch_index_n, self.n_batch, self.x_sum_bg.dtype, self.format_check)
+        sum_pg = chunk.sum_pg(chunk.values)
+        mean_pg = sum_pg / chunk.n_p1
         m2_pg = chunk.sum_squares_pg(chunk.values - chunk.at_values(mean_pg), -mean_pg)
-        self._merge(chunk.present_p, chunk.n_p, mean_pg, m2_pg)
+        self._merge(chunk.present_p, chunk.n_p, sum_pg, m2_pg)
         return {}
 
-    def _merge(self, present_p: torch.Tensor, n_p: torch.Tensor, mean_pg: torch.Tensor, m2_pg: torch.Tensor) -> None:
+    def _add_sums(self, x_ng: torch.Tensor, batch_index_n: torch.Tensor | None) -> None:
+        """Add the cells to the counts and the sums of their batches (all in batch 0 without ``batch_index_n``)."""
+        n_cells = x_ng.shape[0]
+        if self.n_batch == 1 or batch_index_n is None:
+            batch_n = torch.zeros(n_cells, dtype=torch.long, device=x_ng.device)
+        else:
+            batch_n = batch_index_n.long()
+        self.x_size_b += torch.bincount(batch_n, minlength=self.n_batch)
+        if x_ng.layout in (torch.sparse_csr, torch.sparse_coo):
+            # (duplicate or unsorted entries add up all the same: the format is not checked)
+            row, col, values = sparse_rows_cols_values(x_ng)
+            key = batch_n[row] * self.n_vars + col.long()  # the entry's index in the flattened (batch, gene) sums
+            self.x_sum_bg.view(-1).index_add_(0, key, values.to(self.x_sum_bg.dtype))
+        else:
+            self.x_sum_bg.index_add_(0, batch_n, x_ng.to(self.x_sum_bg.dtype))
+
+    def _merge(self, present_p: torch.Tensor, n_p: torch.Tensor, sum_pg: torch.Tensor, m2_pg: torch.Tensor) -> None:
         """
-        Merge the cell counts ``n_p``, means ``mean_pg`` and sums of squared deviations ``m2_pg`` of cells of the
-        batches ``present_p`` (distinct) into the statistics of those batches (Chan et al.).
+        Merge the cell counts ``n_p``, sums ``sum_pg`` and sums of squared deviations ``m2_pg`` of cells of the
+        batches ``present_p`` (distinct) into the statistics of those batches (Chan et al.), in place.
         """
-        dtype = self.x_mean_bg.dtype
+        dtype = self.x_sum_bg.dtype
         n_a_p = self.x_size_b[present_p]
         n_new_p = n_a_p + n_p
         n_a, n_c, n_new = (t.to(dtype).unsqueeze(1) for t in (n_a_p, n_p, n_new_p))
-        mean_a_pg = self.x_mean_bg[present_p]
-        delta_pg = mean_pg - mean_a_pg
-        self.x_mean_bg = self.x_mean_bg.index_put((present_p,), mean_a_pg + delta_pg * (n_c / n_new))
-        self.x_m2_bg = self.x_m2_bg.index_put(
-            (present_p,), self.x_m2_bg[present_p] + m2_pg + delta_pg**2 * (n_a * n_c / n_new)
-        )
-        self.x_size_b = self.x_size_b.index_put((present_p,), n_new_p)
+        sum_a_pg = self.x_sum_bg[present_p]
+        delta_pg = sum_pg / n_c - sum_a_pg / n_a.clamp(min=1)
+        m2 = self._m2()
+        m2.index_put_((present_p,), m2[present_p] + m2_pg + delta_pg**2 * (n_a * n_c / n_new))
+        self.x_sum_bg.index_put_((present_p,), sum_a_pg + sum_pg)
+        self.x_size_b.index_put_((present_p,), n_new_p)
 
     def on_train_start(self, trainer: pl.Trainer) -> None:
         if trainer.world_size > 1:
@@ -302,33 +357,47 @@ class OnePassMeanVarStd(CellariumModel):
 
     # ---- the statistics as cell counts, means and sums of squared deviations ----
 
+    def batch_sums(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The cell count ``n_b`` and the sum ``sum_bg`` of each batch, in the precision of the accumulators."""
+        return self.x_size_b, self.x_sum_bg
+
     def batch_moments(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         The cell count ``n_b``, mean ``mean_bg`` and sum of squared deviations from the mean ``m2_bg`` of each batch,
         in the precision of the accumulators. A batch without cells has a mean and an ``m2`` of zero.
         """
-        return self.x_size_b, self.x_mean_bg, self.x_m2_bg
+        return self.x_size_b, self.x_mean_bg, self._m2()
+
+    def _pooled_sums(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The cell count ``n`` and the sum ``sum_g`` of all the cells."""
+        return self.x_size_b.sum(), self.x_sum_bg.sum(0)
 
     def pooled_moments(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The cell count ``n``, mean ``mean_g`` and sum of squared deviations ``m2_g`` of all the cells."""
         n_b, mean_bg, m2_bg = self.batch_moments()
-        n = n_b.sum()
-        weight_b1 = n_b.unsqueeze(1).to(mean_bg.dtype)
-        mean_g = (weight_b1 * mean_bg).sum(0) / n.clamp(min=1).to(mean_bg.dtype)
+        n, sum_g = self._pooled_sums()
+        mean_g = sum_g / n.clamp(min=1).to(sum_g.dtype)
         # the deviations of the batch means from the overall mean (weighted by zero for a batch without cells)
-        m2_g = (m2_bg + weight_b1 * (mean_bg - mean_g) ** 2).sum(0)
+        m2_g = (m2_bg + n_b.unsqueeze(1).to(mean_bg.dtype) * (mean_bg - mean_g) ** 2).sum(0)
         return n, mean_g, m2_g
 
-    def set_moments(self, n_b: torch.Tensor, mean_bg: torch.Tensor, m2_bg: torch.Tensor) -> None:
+    def set_moments(self, n_b: torch.Tensor, mean_bg: torch.Tensor, m2_bg: torch.Tensor | None) -> None:
         """
         Make the model hold the batches with cell counts ``n_b``, means ``mean_bg`` and sums of squared deviations
-        from the mean ``m2_bg``, converted to the accumulators' precision.
+        from the mean ``m2_bg`` (which a model with ``variance=False`` does not keep), converted to the accumulators'
+        precision.
         """
-        dtype, device = self.x_mean_bg.dtype, self.x_mean_bg.device
+        self._set_sums(n_b, mean_bg * n_b.unsqueeze(1).to(mean_bg.dtype), m2_bg)
+
+    def _set_sums(self, n_b: torch.Tensor, sum_bg: torch.Tensor, m2_bg: torch.Tensor | None) -> None:
+        dtype, device = self.x_sum_bg.dtype, self.x_sum_bg.device
         self.x_size_b = n_b.to(device=device, dtype=torch.int64)
         has_cells_b1 = self.x_size_b.unsqueeze(1) > 0
-        self.x_mean_bg = torch.where(has_cells_b1, mean_bg.to(device=device, dtype=dtype), 0)
-        self.x_m2_bg = torch.where(has_cells_b1, m2_bg.to(device=device, dtype=dtype), 0)
+        self.x_sum_bg = torch.where(has_cells_b1, sum_bg.to(device=device, dtype=dtype), 0)
+        if self.variance:
+            if m2_bg is None:
+                raise ValueError("The statistics have no variances, which this model keeps.")
+            self.x_m2_bg = torch.where(has_cells_b1, m2_bg.to(device=device, dtype=dtype), 0)
 
     def load_moments_from(self, other: OnePassMeanVarStd, scale: float = 1.0) -> None:
         """
@@ -338,56 +407,65 @@ class OnePassMeanVarStd(CellariumModel):
 
         Args:
             other: The fitted model.
-            scale: The statistics are those of ``scale`` times the values that ``other`` was fit to: the means are
+            scale: The statistics are those of ``scale`` times the values that ``other`` was fit to: the sums are
                 multiplied by ``scale``, the sums of squared deviations by ``scale ** 2``. For example, counts
                 normalized to a total of 1e6 are 100 times those normalized to 1e4.
 
         Raises:
-            ValueError: If the genes differ, or the batches can not be matched.
+            ValueError: If the genes differ, if the batches can not be matched, or if this model keeps variances and
+                ``other`` does not.
         """
         assert_arrays_equal("var_names_g", other.var_names_g, "var_names_g", self.var_names_g)
+        if self.variance and not other.variance:
+            raise ValueError("The statistics of a model fit with variance=False have no variances, which this keeps.")
+        m2_bg: torch.Tensor | None = None
         if other.n_batch == self.n_batch:
-            n_b, mean_bg, m2_bg = other.batch_moments()
+            n_b, sum_bg = other.batch_sums()
+            if self.variance:
+                m2_bg = other._m2()
         elif self.n_batch == 1:
-            n, mean_g, m2_g = other.pooled_moments()
-            n_b, mean_bg, m2_bg = n.reshape(1), mean_g.unsqueeze(0), m2_g.unsqueeze(0)
+            n, sum_g = other._pooled_sums()
+            n_b, sum_bg = n.reshape(1), sum_g.unsqueeze(0)
+            if self.variance:
+                m2_bg = other.pooled_moments()[2].unsqueeze(0)
         else:
             raise ValueError(
                 f"The statistics of {other.n_batch} batches can not be used for {self.n_batch} batches: the numbers "
                 "of batches must be equal, or this model must have a single batch."
             )
-        self.set_moments(n_b, mean_bg * scale, m2_bg * scale**2)
+        self._set_sums(n_b, sum_bg * scale, None if m2_bg is None else m2_bg * scale**2)
 
     def merge_across_processes(self) -> None:
         """
         Combine the statistics of all the processes, so that every process has those of all the cells.
 
-        Each batch's overall mean is found from the processes' cell counts and means, and its sum of squared
-        deviations from that mean is the sum over the processes of ``M2_p + N_p (mean_p - mean) ** 2``: a sum of
-        nonnegative terms, so it is exact to the precision of the accumulators. Two all-reduces of
-        ``(n_batch, n_genes)`` arrays, and one of the counts.
+        The counts and the sums are summed. Each batch's sum of squared deviations from its overall mean is the sum
+        over the processes of ``M2_p + N_p (mean_p - mean) ** 2``: a sum of nonnegative terms, so it is exact to the
+        precision of the accumulators. All-reduces of the counts and of one or two ``(n_batch, n_genes)`` arrays.
         """
-        n_b, mean_bg, m2_bg = self.batch_moments()
-        weight_b1 = n_b.unsqueeze(1).to(mean_bg.dtype)
-
+        n_b, sum_bg = self.batch_sums()
         total_n_b = n_b.clone()
         dist.all_reduce(total_n_b)
-        total_bg = weight_b1 * mean_bg
-        dist.all_reduce(total_bg)
-        merged_mean_bg = total_bg / total_n_b.clamp(min=1).unsqueeze(1).to(mean_bg.dtype)
+        total_sum_bg = sum_bg.clone()
+        dist.all_reduce(total_sum_bg)
 
-        merged_m2_bg = m2_bg + weight_b1 * (mean_bg - merged_mean_bg) ** 2
-        dist.all_reduce(merged_m2_bg)
+        merged_m2_bg = None
+        if self.variance:
+            n_b1, total_n_b1 = (t.clamp(min=1).unsqueeze(1).to(sum_bg.dtype) for t in (n_b, total_n_b))
+            deviation_bg = sum_bg / n_b1 - total_sum_bg / total_n_b1
+            # (a process without cells of a batch has a weight of zero)
+            merged_m2_bg = self._m2() + n_b.unsqueeze(1).to(sum_bg.dtype) * deviation_bg**2
+            dist.all_reduce(merged_m2_bg)
 
-        self.set_moments(total_n_b, merged_mean_bg, merged_m2_bg)
+        self._set_sums(total_n_b, total_sum_bg, merged_m2_bg)
 
     # ---- the statistics, as float32 ----
 
     @property
     def mean_g(self) -> torch.Tensor:
         """Mean of all the cells, shape ``(n_genes,)``."""
-        n, mean_g, _ = self.pooled_moments()
-        return torch.where(n > 0, mean_g, float("nan")).float()
+        n, sum_g = self._pooled_sums()
+        return torch.where(n > 0, sum_g / n.clamp(min=1).to(sum_g.dtype), float("nan")).float()
 
     @property
     def var_g(self) -> torch.Tensor:
@@ -403,8 +481,7 @@ class OnePassMeanVarStd(CellariumModel):
     @property
     def batch_mean_bg(self) -> torch.Tensor:
         """Per-batch mean, shape ``(n_batch, n_genes)``."""
-        n_b, mean_bg, _ = self.batch_moments()
-        return torch.where(n_b.unsqueeze(1) > 0, mean_bg, float("nan")).float()
+        return torch.where(self.x_size_b.unsqueeze(1) > 0, self.x_mean_bg, float("nan")).float()
 
     @property
     def batch_var_bg(self) -> torch.Tensor:
@@ -415,12 +492,8 @@ class OnePassMeanVarStd(CellariumModel):
     def on_train_end(self, trainer: pl.Trainer) -> None:
         """Save a summary output CSV so we need not load the checkpoint downstream."""
         if trainer.is_global_zero and (self.output_path is not None):
-            df = pd.DataFrame(
-                {
-                    "var_names_g": self.var_names_g,
-                    "mean_g": self.mean_g.detach().cpu().numpy(),
-                    "var_g": self.var_g.detach().cpu().numpy(),
-                    "std_g": self.std_g.detach().cpu().numpy(),
-                }
-            )
-            df.to_csv(self.output_path, index=False)
+            columns = {"var_names_g": self.var_names_g, "mean_g": self.mean_g.detach().cpu().numpy()}
+            if self.variance:
+                columns["var_g"] = self.var_g.detach().cpu().numpy()
+                columns["std_g"] = self.std_g.detach().cpu().numpy()
+            pd.DataFrame(columns).to_csv(self.output_path, index=False)

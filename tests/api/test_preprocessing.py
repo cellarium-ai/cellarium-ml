@@ -1,16 +1,20 @@
 # Copyright Contributors to the Cellarium project.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import importlib
+from typing import Any
+
 import anndata as ad
 import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
 import pytest
 import scanpy as sc
+import scipy.sparse as sp
 import torch
 
 from cellarium.ml import CellariumModule
-from cellarium.ml.api import CellariumData
+from cellarium.ml.api import CellariumData, _data_transforms
 from cellarium.ml.api._data_transforms import (
     NORMALIZED,
     NORMALIZED_LOG1P,
@@ -345,11 +349,10 @@ def test_pseudobulk_returns_expected_anndata_and_restores_datamodule_state(cdata
     assert "n_cells" in result.obs.columns
     assert result.obs["n_cells"].sum() == len(cdata.datamodule.dadc)
 
-    assert "pseudobulk_mean" in result.layers
-    assert "pseudobulk_std" in result.layers
-    np.testing.assert_array_equal(result.X, result.layers["pseudobulk_mean"])
-    assert result.layers["pseudobulk_mean"].shape == (3, len(cdata.datamodule.var_names_g))
-    assert result.layers["pseudobulk_std"].shape == (3, len(cdata.datamodule.var_names_g))
+    # the raw counts are summed, as sparse integers; their mean and variance are not computed
+    assert set(result.layers) == {"counts"}
+    assert sp.isspmatrix_csr(result.X) and result.X.dtype == np.int32
+    assert (result.X != result.layers["counts"]).nnz == 0
 
     # side-effect-free: datamodule state restored to what it was before pseudobulk() ran
     assert set(datamodule.batch_keys.keys()) == original_batch_keys
@@ -361,6 +364,8 @@ def test_pseudobulk_zscore_smoke(cdata):
 
     assert result.n_obs == 3
     assert result.n_vars == len(cdata.datamodule.var_names_g)
+    with pytest.raises(ValueError, match="zscore"):
+        pseudobulk(cdata, batch_key="cell_type", zscore=True, accelerator="cpu")
 
 
 @pytest.mark.parametrize("zscore", [False, True])
@@ -371,7 +376,13 @@ def test_pseudobulk_matches_the_statistics_of_the_groups(cdata, zscore):
         x = (x - x.mean(0)) / (x.std(0, ddof=1) + 1e-4)
 
     result = pseudobulk(
-        cdata, batch_key="cell_type", normalize_total=True, log1p=True, zscore=zscore, accelerator="cpu"
+        cdata,
+        batch_key="cell_type",
+        normalize_total=True,
+        log1p=True,
+        zscore=zscore,
+        variance=True,
+        accelerator="cpu",
     )
 
     for group in result.obs_names:
@@ -390,5 +401,177 @@ def test_pseudobulk_reuses_its_statistics_and_zscores_without_another_pass(cdata
     pseudobulk(cdata, batch_key="cell_type", log1p=True, accelerator="cpu")
     pseudobulk(cdata, batch_key="cell_type", log1p=True, zscore=True, accelerator="cpu")
     assert len(fits) == 1
-    assert fits[0][0] == OnePassRecipe(normalize_total=False, log1p=True, batch_key="cell_type")
-    assert "onepass_raw_log1p_by_cell_type" in cdata.trained_modules
+    # the sums of the raw counts and of their log1p, by group, and the statistics of the log1p of all the cells
+    assert [recipe.key() for recipe in fits[0][:3]] == [
+        "onepass_raw_sums_grouped_by_cell_type",
+        "onepass_raw_log1p_sums_grouped_by_cell_type",
+        "onepass_raw_log1p",
+    ]
+    assert "onepass_raw_log1p_sums_grouped_by_cell_type" in cdata.trained_modules
+
+
+_DONORS = ["d0", "d1", "d2", "d_empty"]  # "d_empty" is a category that no cell has
+_CONDITION_OF_DONOR = {"d0": "control", "d1": "control", "d2": "treated"}
+
+
+@pytest.fixture(params=["h5ad", "deltacells"])
+def donor_data(request, tmp_path, deltacells_kwargs) -> tuple[CellariumData, ad.AnnData]:
+    """
+    Cells of three cell types from three donors, with the donor-level obs column ``condition`` and the per-cell
+    ``n_counts``, as a CellariumData (of h5ad files or a deltacells dataset) and as the AnnData it was written from.
+    """
+    rng = np.random.default_rng(1)
+    n_cells, n_genes = 60, 12
+    donors = rng.choice(_DONORS[:3], size=n_cells)
+    obs = pd.DataFrame(
+        {
+            "cell_type": pd.Categorical(rng.choice(["T cell", "B cell", "NK cell"], size=n_cells)),
+            "donor": pd.Categorical(donors, categories=_DONORS),
+            "condition": pd.Categorical([_CONDITION_OF_DONOR[d] for d in donors]),
+            "n_counts": rng.integers(100, 10000, size=n_cells),
+        },
+        index=[f"cell{i}" for i in range(n_cells)],
+    )
+    x = rng.poisson(lam=rng.lognormal(1.0, 1.5, size=n_genes), size=(n_cells, n_genes)).astype(np.float32)
+    adata = ad.AnnData(X=x, obs=obs, var=pd.DataFrame(index=[f"gene{k}" for k in range(n_genes)]))
+    h5ad_paths = []
+    for i, cells in enumerate([slice(0, 30), slice(30, 60)]):
+        path = tmp_path / f"donors_{i}.h5ad"
+        part = adata[cells].copy()
+        part.X = sp.csr_matrix(part.X)
+        part.write_h5ad(path)
+        h5ad_paths.append(str(path))
+    if request.param == "h5ad":
+        return CellariumData(h5ad_paths=h5ad_paths), adata
+    pytest.importorskip("deltacells._core")
+    from cellarium.ml.api import create_deltacells_dataset
+
+    uri = create_deltacells_dataset(h5ad_paths, str(tmp_path / "deltacells"), tile_size=15, level=3, log=None)
+    return CellariumData.from_deltacells(uri, deltacells_kwargs=deltacells_kwargs), adata
+
+
+def _check_groups(
+    result: ad.AnnData, adata: ad.AnnData, keys: list[str], values: np.ndarray | None = None, min_cells: int = 1
+) -> None:
+    """Check the counts, statistics (of `values`, if given) and keys of each group of `result` against `adata`, and
+    that all the groups that have at least `min_cells` cells are there."""
+    x = adata[:, result.var_names].X
+    groups = {group: cells for group, cells in adata.obs.groupby(keys, observed=True).indices.items()}
+    assert len(result) == sum(len(cells) >= min_cells for cells in groups.values())
+    for i in range(len(result)):
+        group = tuple(result.obs[key].iloc[i] for key in keys)
+        cells = groups[group[0] if len(keys) == 1 else group]
+        assert result.obs["n_cells"].iloc[i] == len(cells)
+        np.testing.assert_array_equal(result.layers["counts"][i].toarray()[0], x[cells].sum(0))
+        if values is None:
+            continue
+        np.testing.assert_allclose(result.layers["pseudobulk_mean"][i], values[cells].mean(0), rtol=1e-4, atol=1e-5)
+        if len(cells) > 1:
+            np.testing.assert_allclose(
+                result.layers["pseudobulk_std"][i], values[cells].std(0, ddof=1), rtol=1e-4, atol=1e-5
+            )
+
+
+def test_pseudobulk_by_several_columns(donor_data, fits):
+    cdata, adata = donor_data
+    result = pseudobulk(
+        cdata, batch_key=["donor", "cell_type"], normalize_total=True, log1p=True, variance=True, accelerator="cpu"
+    )
+
+    x = adata[:, result.var_names].X.astype(np.float64)
+    _check_groups(result, adata, ["donor", "cell_type"], np.log1p(10_000 * x / (x.sum(1, keepdims=True) + 1e-6)))
+    # one row per combination that some cell has, sorted by donor and then by cell type
+    expected = adata.obs.groupby(["donor", "cell_type"], observed=True).size().index
+    assert list(zip(result.obs["donor"], result.obs["cell_type"])) == list(expected)
+    assert result.obs_names[0] == f"{expected[0][0]}_{expected[0][1]}"
+    assert result.layers["counts"].dtype == np.int32
+    # condition is the same for each donor, so it is carried over; n_counts varies, so it is not
+    assert list(result.obs.columns) == ["n_cells", "donor", "cell_type", "condition"]
+    assert list(result.obs["condition"]) == [_CONDITION_OF_DONOR[d] for d in result.obs["donor"]]
+    assert isinstance(result.obs["condition"].dtype, pd.CategoricalDtype)
+
+    # one pass, for the requested statistics and for the raw counts, which are then reused
+    assert len(fits) == 1
+    assert "onepass_norm1e4_log1p_grouped_by_donor+cell_type" in cdata.trained_modules
+    assert "onepass_raw_sums_grouped_by_donor+cell_type" in cdata.trained_modules
+    pseudobulk(cdata, batch_key=["donor", "cell_type"], accelerator="cpu")
+    assert len(fits) == 1
+
+
+def test_pseudobulk_min_cells_and_genes_included(donor_data):
+    cdata, adata = donor_data
+    sizes = adata.obs.groupby(["donor", "cell_type"], observed=True).size()
+    min_cells = int(np.median(sizes))
+    genes = ["gene3", "gene0", "gene7"]
+    result = pseudobulk(
+        cdata, batch_key=["donor", "cell_type"], min_cells=min_cells, genes_included=genes, accelerator="cpu"
+    )
+
+    assert sorted(result.var_names) == sorted(genes)
+    _check_groups(result, adata, ["donor", "cell_type"], min_cells=min_cells)
+    assert 0 < len(result) < len(sizes)
+    with pytest.raises(ValueError, match="No group has"):
+        pseudobulk(cdata, batch_key="donor", min_cells=len(adata) + 1, accelerator="cpu")
+
+
+def test_pseudobulk_checks_the_memory_before_the_pass(donor_data, monkeypatch, fits):
+    cdata, _ = donor_data
+    # not enough for the sums of one feature over the groups
+    monkeypatch.setattr(_data_transforms, "available_memory_bytes", lambda: 10)
+    with pytest.raises(MemoryError, match="min_cells"):
+        pseudobulk(cdata, batch_key=["donor", "cell_type"], accelerator="cpu")
+    assert fits == []
+
+
+def test_pseudobulk_a_chunk_of_the_features_at_a_time_matches_all_at_once(donor_data, monkeypatch, fits):
+    cdata, adata = donor_data
+    module = importlib.import_module("cellarium.ml.api.preprocessing.pseudobulk")
+    features_per_pass = module._features_per_pass
+    monkeypatch.setattr(module, "_features_per_pass", lambda *args: min(5, features_per_pass(*args)))
+    monkeypatch.setattr(module, "_CHUNK_BYTES", 4 * adata.n_vars * 3)  # sparse blocks of 3 rows
+    keys = ["donor", "cell_type"]
+    options: dict[str, Any] = dict(normalize_total=True, log1p=True, zscore=True, variance=True, accelerator="cpu")
+    chunked = pseudobulk(cdata, keys, **options)
+
+    # three passes (of 5, 5 and 2 of the 12 genes), whose statistics are not kept
+    assert len(fits) == 3
+    assert not any("features" in key for key in cdata.trained_modules)
+    _check_groups(chunked, adata, keys)
+    assert chunked.layers["counts"].dtype == np.int32
+
+    monkeypatch.setattr(module, "_features_per_pass", features_per_pass)
+    whole = pseudobulk(cdata, keys, **options)
+    assert len(fits) == 4
+    # each cell normalized by its total of all the genes, not of those of a chunk
+    for layer in ["pseudobulk_mean", "pseudobulk_std"]:
+        np.testing.assert_allclose(chunked.layers[layer], whole.layers[layer], rtol=1e-5, atol=1e-6)
+    assert (chunked.layers["counts"] != whole.layers["counts"]).nnz == 0
+
+
+def test_pseudobulk_leaves_out_groups_without_cells(donor_data):
+    cdata, adata = donor_data
+    result = pseudobulk(cdata, batch_key="donor", accelerator="cpu")
+
+    # the category "d_empty" has no cells
+    assert list(result.obs_names) == ["d0", "d1", "d2"]
+    assert result.obs.index.name == "donor"
+    _check_groups(result, adata, ["donor"])
+    assert list(result.obs["condition"]) == ["control", "control", "treated"]
+
+    # nor are there rows for the donors of the cells that a view leaves out
+    view = cdata[(adata.obs["donor"] != "d1").to_numpy()]
+    assert list(pseudobulk(view, batch_key=["condition", "donor"], accelerator="cpu").obs_names) == [
+        "control_d0",
+        "treated_d2",
+    ]
+
+
+def test_pseudobulk_obs_columns(donor_data):
+    cdata, _ = donor_data
+    result = pseudobulk(cdata, batch_key="donor", obs_columns=[], accelerator="cpu")
+    assert list(result.obs.columns) == ["n_cells", "donor"]
+
+    with pytest.raises(ValueError, match="'n_counts' has more than one value"):
+        pseudobulk(cdata, batch_key="donor", obs_columns=["condition", "n_counts"], accelerator="cpu")
+    with pytest.raises(KeyError):
+        pseudobulk(cdata, batch_key="donor", obs_columns=["no_such_column"], accelerator="cpu")

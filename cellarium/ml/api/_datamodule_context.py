@@ -9,6 +9,11 @@ restrict validation/train-val splits for the duration of a single training run.
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import cached_property
+
+import numpy as np
+import pandas as pd
 
 from cellarium.ml import CellariumAnnDataDataModule
 from cellarium.ml.api._view_collections import unwrap_collection
@@ -39,6 +44,41 @@ def batch_index_field(batch_key: str) -> AnnDataField:
     """The field ``batch_index_n`` of the codes of the categorical batch column ``batch_key`` (see
     :func:`check_batch_key`)."""
     return AnnDataField(attr="obs", key=batch_key, convert_fn=batch_categories_to_codes)
+
+
+@dataclass(frozen=True)
+class GroupCodes:
+    """
+    The ``convert_fn`` of the field of :func:`group_index_field`: the position in ``groups`` of each cell's combination
+    of the values (as strings) of the ``obs`` columns ``keys``, or ``len(groups)`` for a cell whose combination is not
+    one of them (a group that is left out, or a missing value). It can be pickled, for the workers of a dataloader
+    and for saved sessions.
+    """
+
+    keys: tuple[str, ...]
+    groups: tuple[tuple[str, ...], ...]
+
+    @cached_property
+    def index(self) -> pd.MultiIndex:
+        return pd.MultiIndex.from_tuples(self.groups, names=list(self.keys))
+
+    def __call__(self, obs: pd.DataFrame) -> np.ndarray:
+        values = pd.MultiIndex.from_arrays([obs[key].astype(str) for key in self.keys], names=list(self.keys))
+        codes = self.index.get_indexer(values)
+        return np.where(codes < 0, len(self.groups), codes).astype(np.int32)
+
+    def __getstate__(self) -> dict:
+        state = dict(self.__dict__)
+        state.pop("index", None)  # rebuilt where it is used
+        return state
+
+
+def group_index_field(keys: tuple[str, ...], groups: tuple[tuple[str, ...], ...]) -> AnnDataField:
+    """
+    The field ``batch_index_n`` of the position, in ``groups``, of each cell's combination of the values (as strings)
+    of the categorical ``obs`` columns ``keys``, and ``len(groups)`` for the other cells (see :class:`GroupCodes`).
+    """
+    return AnnDataField(attr="obs", key=list(keys), convert_fn=GroupCodes(keys=keys, groups=groups))
 
 
 @contextmanager

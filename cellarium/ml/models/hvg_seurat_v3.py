@@ -210,7 +210,7 @@ class HVGSeuratV3(CellariumModel):
         # and the checkpoint is not kept with the model's hyperparameters)
         self.onepass_checkpoint = onepass_checkpoint
         if onepass is not None:
-            if self.onepass.x_mean_bg.device.type == "meta":
+            if self.onepass.x_sum_bg.device.type == "meta":
                 raise ValueError(
                     "onepass can not be given to a model that is built on the meta device (as the command line "
                     "builds it): pass onepass_checkpoint instead."
