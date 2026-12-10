@@ -101,7 +101,7 @@ def highly_variable_genes(
         (``trained_modules["onepass_raw"]``, which :func:`~cellarium.ml.api.tools.cnmf` also uses): if that is
         already computed, ``"seurat_v3"`` reads the data once. A pass that computes a mean and variance computes
         those that other api functions use, too (see :func:`~cellarium.ml.api.preprocessing.pseudobulk`), and the
-        QC metrics (see :func:`~cellarium.ml.api.preprocessing.calculate_qc_metrics`).
+        per-feature QC metrics (see :func:`~cellarium.ml.api.preprocessing.calculate_qc_metrics`).
 
         When the data has features that are not genes, the statistics of the normalized counts of ``"seurat"`` and
         ``"kotliar"`` are of the genes, normalized by each cell's gene count.

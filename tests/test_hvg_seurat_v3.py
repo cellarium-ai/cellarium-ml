@@ -295,8 +295,8 @@ def test_hvg_seurat_v3_invalid_batch_clip_not_zero():
     # mean_j = (j+1)*0.5, var_j = mean_j * 2
     means = torch.arange(1, n_genes + 1, dtype=torch.float32) * 0.5
     vars_ = means * 2.0
-    model.onepass.x_mean_bg[0] = means
-    model.onepass.x_m2_bg[0] = vars_ * (N - 1)
+    model.onepass.x_sum_bg[0] = means * N
+    model.onepass._m2()[0] = vars_ * (N - 1)
 
     model._compute_clip_val()
 

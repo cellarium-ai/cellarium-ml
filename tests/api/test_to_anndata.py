@@ -312,6 +312,21 @@ def test_geometric_sketch_kwargs_only_go_with_a_sketch_and_do_not_set_what_the_m
             cdata.to_anndata("geometric_sketch", 10, geometric_sketch_kwargs={name: 1})
 
 
+def test_it_writes_to_h5ad_without_nullable_strings(cdata, tmp_path):
+    # a string computed for some of the cells (nullable inside cellarium) and the string var index of deltacells
+    cdata.obs_computed["label"] = pd.array(["even", None] * 20, dtype="string")
+    cdata._var = cdata.var.set_axis(cdata.var.index.astype("string"))
+
+    adata = cdata.to_anndata()
+
+    assert isinstance(adata.obs["computed_label"].dtype, pd.CategoricalDtype)
+    assert adata.var.index.dtype == object
+    with ad.settings.override(allow_write_nullable_strings=False):
+        adata.write_h5ad(tmp_path / "cells.h5ad")
+    read = ad.read_h5ad(tmp_path / "cells.h5ad")
+    assert read.obs["computed_label"].isna().tolist() == (np.arange(40) % 2 == 1).tolist()
+
+
 def test_cells_that_do_not_fit_are_not_read(cdata):
     with pytest.raises(MemoryError):
         cdata.to_anndata(max_gb=1e-9)

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 
+import signal
 import warnings
 from collections.abc import Callable, Iterator
 from functools import partial
@@ -132,6 +133,21 @@ def _share_tensors_by_file_name() -> None:
         torch.multiprocessing.set_sharing_strategy("file_system")
 
 
+def _ignore_sigint_in_worker(worker_id: int) -> None:
+    """
+    The ``worker_init_fn`` of the dataloaders with workers: the worker ignores SIGINT, and so does the
+    ``torch_shm_manager`` that it starts for its shared-memory files (an ignored signal stays ignored across
+    ``exec``).
+
+    An interruption is for the main process, which stops the workers itself as the iteration ends. But an interrupt
+    may reach every process: Jupyter in VS Code sends SIGINT to each descendant of the kernel, and Ctrl-C in a
+    terminal to the whole process group. A ``torch_shm_manager`` has no handler of SIGINT, so it would die, and the
+    next tensor that is freed whose file it managed, in a worker or in the main process, would make torch abort the
+    process (SIGABRT, a crash of the kernel in a notebook), leaving the files in ``/dev/shm``.
+    """
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
 def make_dataloader(
     dataset: Dataset,
     *,
@@ -157,7 +173,12 @@ def make_dataloader(
     if num_workers == 0:
         return DataLoader(dataset, collate_fn=collate_fn, **arguments)
     _share_tensors_by_file_name()
-    return _SharedValuesOnceDataLoader(dataset, collate_fn=_SendSharedValuesOnce(collate_fn), **arguments)
+    return _SharedValuesOnceDataLoader(
+        dataset,
+        collate_fn=_SendSharedValuesOnce(collate_fn),
+        worker_init_fn=_ignore_sigint_in_worker,
+        **arguments,
+    )
 
 
 class CellariumAnnDataDataModule(pl.LightningDataModule):

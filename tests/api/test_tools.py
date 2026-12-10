@@ -77,7 +77,7 @@ def test_pca_registers_trained_module(cdata, hvg_computed):
     assert {"pca", "other_pca"} | DEFAULT_STATISTICS == set(cdata.trained_modules)
 
 
-DEFAULT_STATISTICS = {"onepass_raw", "onepass_norm1e4", "onepass_norm1e4_log1p", "qc_metrics"}
+DEFAULT_STATISTICS = {"onepass_raw", "onepass_norm1e4", "onepass_norm1e4_log1p", "qc_metrics_var"}
 
 
 def test_pca_statistics_do_not_replace_the_hvg_onepass(cdata, hvg_computed):

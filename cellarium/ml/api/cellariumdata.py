@@ -1734,6 +1734,10 @@ class CellariumData:
         * ``obsm``: the entries of ``obsm``, and the embeddings by trained modules (see ``collect_embeddings``) as
           ``X_<key>``, where ``key`` is the key of the module in ``trained_modules`` (for example ``X_pca``).
 
+        Strings are categorical or object, not pandas' nullable ``string`` dtype, so that the AnnData can be written to
+        h5ad without ``anndata.settings.allow_write_nullable_strings`` (see
+        :func:`~cellarium.ml.api.utils.anndata_frame`).
+
         The embeddings are computed from the cells in memory once they have been selected, so they do not need another
         pass over the data.
 

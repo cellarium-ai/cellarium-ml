@@ -57,6 +57,17 @@ def test_sparse_rows_cols_values_and_with_values(to_torch_sparse):
     np.testing.assert_array_equal(doubled.to_dense().numpy(), 2 * x.toarray())
 
 
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_sparse_rows_of_a_csr_tensor_with_empty_rows(index_dtype):
+    x = scipy.sparse.csr_matrix(np.array([[0, 0, 0], [1, 0, 2], [0, 0, 0], [0, 3, 0], [0, 0, 0]], dtype=np.float32))
+    tensor = torch.sparse_csr_tensor(
+        torch.as_tensor(x.indptr, dtype=index_dtype), torch.as_tensor(x.indices, dtype=index_dtype), x.data, x.shape
+    )
+    row, _, _ = sparse_rows_cols_values(tensor)
+    assert row.dtype == torch.int64
+    np.testing.assert_array_equal(row.numpy(), x.tocoo().row)
+
+
 def test_sparse_tensor_to_scipy_csr_rejects_dense_tensors():
     with pytest.raises(ValueError):
         sparse_tensor_to_scipy_csr(torch.zeros(2, 3))

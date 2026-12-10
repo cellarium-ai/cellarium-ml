@@ -168,21 +168,30 @@ def test_the_metrics_match_scanpy(qc_cdata, counts):
     assert obs["entropy"][11] == 0  # a single count
 
 
-def test_the_first_pass_of_any_function_computes_the_metrics_once(qc_cdata, fits):
+def test_the_first_pass_of_any_function_computes_the_per_feature_metrics_only(qc_cdata, counts, fits):
     highly_variable_genes(qc_cdata, n_top_genes=10, flavor="seurat", accelerator="cpu")
+    assert "qc_metrics_var" in [recipe.key() for recipe in fits[0]]
+    np.testing.assert_array_equal(qc_cdata.var_computed["n_cells_nonzero"], (counts > 0).sum(0))
+    assert not qc_cdata.obs_computed
+
+    calculate_qc_metrics(qc_cdata, accelerator="cpu", var_only=True)
+    assert len(fits) == 1  # nothing read again
+
+    # the per-cell metrics are computed by calculate_qc_metrics, in a pass of their own (the others are computed)
+    calculate_qc_metrics(qc_cdata, accelerator="cpu")
+    assert [recipe.key() for recipe in fits[1]] == ["qc_metrics"]
     computed = {key: np.asarray(value).copy() for key, value in qc_cdata.obs_computed.items()}
     assert {"total_count", "entropy", "frac_count_mt"} <= set(computed)
-    assert {"n_cells_nonzero", "frac_cells_nonzero"} <= set(qc_cdata.var_computed)
 
     calculate_qc_metrics(qc_cdata, accelerator="cpu")
-    assert len(fits) == 1  # nothing read again
+    assert len(fits) == 2  # nothing read again
     for key, value in computed.items():
         np.testing.assert_array_equal(np.asarray(qc_cdata.obs_computed[key]), value)
 
     # changing the sets computes them again
     qc_cdata.qc_feature_sets["housekeeping"] = ["GAPDH", "ACTB"]
     calculate_qc_metrics(qc_cdata, accelerator="cpu")
-    assert len(fits) == 2 and "frac_count_housekeeping" in qc_cdata.obs_computed
+    assert len(fits) == 3 and "frac_count_housekeeping" in qc_cdata.obs_computed
 
 
 def test_the_number_of_batches_in_which_a_feature_is_detected(qc_cdata, counts):
@@ -191,6 +200,33 @@ def test_the_number_of_batches_in_which_a_feature_is_detected(qc_cdata, counts):
     expected = (counts[in_a] > 0).any(0).astype(int) + (counts[~in_a] > 0).any(0).astype(int)
     np.testing.assert_array_equal(qc_cdata.var_computed["n_batches_nonzero_by_batch"], expected)
     assert "qc_metrics_by_batch" in qc_cdata.trained_modules
+
+
+def test_var_only_computes_the_per_feature_metrics_alone_in_a_pass_of_their_own(qc_cdata, counts, fits):
+    calculate_qc_metrics(qc_cdata, batch_key="batch", accelerator="cpu", var_only=True)
+    assert [[recipe.key() for recipe in recipes] for recipes in fits] == [["qc_metrics_var_by_batch"]]
+    assert not qc_cdata.obs_computed
+    var = qc_cdata.var_computed
+    np.testing.assert_allclose(var["total_count"], counts.sum(0), rtol=1e-6)
+    np.testing.assert_allclose(var["mean_count_per_cell"], counts.mean(0), rtol=1e-6)
+    np.testing.assert_array_equal(var["n_cells_nonzero"], (counts > 0).sum(0))
+    in_a = np.arange(len(counts)) % 2 == 0
+    expected = (counts[in_a] > 0).any(0).astype(int) + (counts[~in_a] > 0).any(0).astype(int)
+    np.testing.assert_array_equal(var["n_batches_nonzero_by_batch"], expected)
+
+
+def test_var_only_is_served_by_any_metrics_and_serves_no_others(qc_cdata, fits):
+    calculate_qc_metrics(qc_cdata, accelerator="cpu")
+    calculate_qc_metrics(qc_cdata, accelerator="cpu", var_only=True)
+    assert len(fits) == 1  # nothing read again
+
+    # the metrics of no batches do not serve those of batches; the per-feature metrics do not serve the per-cell ones
+    calculate_qc_metrics(qc_cdata, batch_key="batch", accelerator="cpu", var_only=True)
+    calculate_qc_metrics(qc_cdata, batch_key="batch", accelerator="cpu")
+    assert [[recipe.key() for recipe in recipes] for recipes in fits[1:]] == [
+        ["qc_metrics_var_by_batch"],
+        ["qc_metrics_by_batch"],
+    ]
 
 
 def test_a_view_keeps_the_per_cell_metrics_but_not_the_per_feature_ones(qc_cdata, counts):

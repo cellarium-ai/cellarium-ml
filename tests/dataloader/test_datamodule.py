@@ -1,6 +1,8 @@
 # Copyright Contributors to the Cellarium project.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -304,3 +306,71 @@ def test_a_dataloader_with_workers_shares_tensors_by_file_name(monkeypatch: pyte
     assert strategies == []  # no workers: nothing is shared
     datamodule_module.make_dataloader(dataset, collate_fn=collate_fn, num_workers=1)
     assert strategies == ["file_system"]
+
+
+# Run in a new process, which has never received a tensor from a worker: a process that has keeps the connection to
+# that worker's torch_shm_manager, and the workers that it starts later inherit it and use that manager (whose own
+# worker may be gone) rather than start their own. And the abort that this checks for must not take pytest with it.
+_INTERRUPT_EVERY_PROCESS = """
+import os
+import signal
+import time
+
+import numpy as np
+
+from cellarium.ml.core.datamodule import make_dataloader
+from cellarium.ml.utilities.data import collate_fn
+
+
+def children(pid):
+    found = []
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                with open(f"/proc/{entry}/stat") as stat:
+                    fields = stat.read().rsplit(")", 1)[1].split()  # after the name, which may have spaces
+            except OSError:  # the process is gone
+                continue
+            if int(fields[1]) == pid:
+                found.append(int(entry))
+    return found
+
+
+def descendants(pid):
+    kids = children(pid)
+    return kids + [grandchild for kid in kids for grandchild in descendants(kid)]
+
+
+def name(pid):
+    with open(f"/proc/{pid}/comm") as comm:
+        return comm.read().strip()
+
+
+loader = make_dataloader([{"x_ng": np.zeros((1, 1000), dtype=np.float32)}] * 8, collate_fn=collate_fn, num_workers=2)
+iterator = iter(loader)
+batch = next(iterator)  # in a shared-memory file of a worker's torch_shm_manager
+processes = descendants(os.getpid())
+assert any(name(pid).startswith("torch_shm_manag") for pid in processes), [name(pid) for pid in processes]
+for pid in processes:  # as Jupyter in VS Code interrupts a kernel
+    try:
+        os.kill(pid, signal.SIGINT)
+    except ProcessLookupError:
+        pass
+time.sleep(1)  # for a process that SIGINT kills to be gone
+# if the managers are gone, freeing a batch or receiving one fails (torch aborts the process, or raises), and if the
+# workers are gone, the iteration fails
+del batch
+for batch in iterator:
+    pass
+"""
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="finds the processes of the dataloader in /proc")
+def test_an_interrupt_of_the_dataloader_processes_does_not_abort_the_main_process() -> None:
+    # Jupyter in VS Code interrupts a kernel by sending SIGINT to each of its descendants: a torch_shm_manager that
+    # died of it would make torch fail as the process next frees or receives a tensor whose file it managed (often by
+    # aborting the process: a crash of the kernel), and a worker that died of it would end the iteration
+    result = subprocess.run(
+        [sys.executable, "-c", _INTERRUPT_EVERY_PROCESS], capture_output=True, text=True, timeout=300
+    )
+    assert result.returncode == 0, f"exit code {result.returncode}:\n{result.stderr[-3000:]}"

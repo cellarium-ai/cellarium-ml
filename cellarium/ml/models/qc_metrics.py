@@ -203,30 +203,32 @@ class QCMetrics(CellariumModel):
             return {}
         if self.n_batch > 1 and batch_index_n is None:
             raise ValueError("batch_index_n is required when n_batch > 1.")
-        dtype = self.total_count_g.dtype
         if x_ng.layout in (torch.sparse_csr, torch.sparse_coo):
             row, col, values = sparse_rows_cols_values(x_ng)
             self.format_check.update(row, col)
+            # stored zeros are not detections (checked first: filtering copies every entry, and there are rarely any)
+            if (values == 0).any():
+                detected = values != 0
+                row, col, values = row[detected], col[detected], values[detected]
         else:
             row, col = torch.nonzero(x_ng, as_tuple=True)
             values = x_ng[row, col]
-        detected = values != 0
-        row, col, values = row[detected], col[detected].long(), values[detected].to(dtype)
+        values = values.to(self.total_count_g.dtype)
 
-        batch_n = (
-            torch.zeros(n_cells, dtype=torch.long, device=row.device)
-            if self.n_batch == 1 or batch_index_n is None
-            else batch_index_n.reshape(-1).long()
-        )
-        self.total_count_g = self.total_count_g.index_add(0, col, values)
-        key = batch_n[row] * self.n_vars + col
-        self.n_cells_nonzero_bg = (
-            self.n_cells_nonzero_bg.reshape(-1).index_add(0, key, torch.ones_like(key)).view(self.n_batch, self.n_vars)
-        )
-        self.n_cells_b = self.n_cells_b.index_add(0, batch_n, torch.ones_like(batch_n))
+        # (the sums are added in place, and the column indices are used as they are, int32 or int64: no copies)
+        if self.n_batch == 1 or batch_index_n is None:
+            batch_n = torch.zeros(n_cells, dtype=torch.long, device=row.device)
+            key = col
+        else:
+            batch_n = batch_index_n.reshape(-1).long()
+            key = batch_n[row] * self.n_vars + col  # the entry's index in the flattened (batch, feature) counts
+        self.total_count_g.index_add_(0, col, values)
+        ones = torch.ones(1, dtype=self.n_cells_nonzero_bg.dtype, device=key.device).expand(len(key))
+        self.n_cells_nonzero_bg.view(-1).index_add_(0, key, ones)
+        self.n_cells_b.index_add_(0, batch_n, torch.ones_like(batch_n))
 
         if self.n_obs is not None and row_indices_n is not None:
-            metrics = self._cell_metrics(n_cells, row, col, values)
+            metrics = self._cell_metrics(n_cells, row, col.long(), values)
             positions = np.asarray(row_indices_n.detach().cpu().numpy(), dtype=np.int64).reshape(-1)
             self._cell_chunks.append((positions, {k: v.detach().cpu().numpy() for k, v in metrics.items()}))
         return {}

@@ -14,6 +14,7 @@ def calculate_qc_metrics(
     cdata: CellariumData,
     batch_key: str | None = None,
     accelerator: Literal["cpu", "mps", "cuda", "auto"] = "auto",
+    var_only: bool = False,
 ) -> None:
     """
     Compute the quality-control metrics of the cells and of the features of the raw counts, in one pass over the
@@ -36,25 +37,33 @@ def calculate_qc_metrics(
     number of cells in which the feature is detected), ``frac_cells_nonzero``, and with a ``batch_key``,
     ``n_batches_nonzero_by_<batch_key>`` (the number of batches in which the feature is detected).
 
-    The metrics are computed in the first pass over the data of any api function (for example
-    :func:`~cellarium.ml.api.preprocessing.highly_variable_genes` or :func:`~cellarium.ml.api.tools.pca`), which
-    computes all the statistics that the api functions use at once. This function makes the pass if none has been
-    made, or again if the feature types or :attr:`CellariumData.qc_feature_sets` have changed since, or for a
-    ``batch_key`` that they were not computed with; otherwise it reads nothing. The fitted module is stored as
+    The per-cell metrics are computed only by this function, in a pass over the data that also computes the
+    statistics that the other api functions use, if they are not computed yet. It makes the pass if the metrics are
+    not computed yet, or again if the feature types or :attr:`CellariumData.qc_feature_sets` have changed since, or for
+    a ``batch_key`` that they were not computed with; otherwise it reads nothing. The fitted module is stored as
     ``cdata.trained_modules["qc_metrics"]`` (or ``"qc_metrics_by_<batch_key>"``).
+
+    With ``var_only``, only the per-feature metrics are computed, in a pass that fits nothing else, which is several
+    times faster (on the CPU in particular): no per-cell metric is put in ``cdata.obs_computed``. The first pass over
+    the data of any api function (for example :func:`~cellarium.ml.api.preprocessing.highly_variable_genes` or
+    :func:`~cellarium.ml.api.tools.pca`) computes these too, without a ``batch_key``. Metrics already computed (of the
+    ``batch_key``, if it is given) serve without reading the data; the module of a new pass is stored as
+    ``cdata.trained_modules["qc_metrics_var"]`` (or ``"qc_metrics_var_by_<batch_key>"``).
 
     Args:
         cdata: :class:`CellariumData` instance containing the data.
         batch_key: The categorical ``obs`` column of the batches, for the number of batches in which each feature is
             detected.
         accelerator: The accelerator to use for the pass, in ["cpu", "mps", "cuda", "auto"].
+        var_only: Compute only the per-feature metrics (in ``cdata.var_computed``).
 
     Warns:
-        UserWarning: If some of the default sets of genes (mitochondrial, ribosomal, hemoglobin) were not detected.
+        UserWarning: If some of the default sets of genes (mitochondrial, ribosomal, hemoglobin) were not detected
+            (unless ``var_only``).
     """
     if batch_key is not None:
         check_batch_key(cdata.datamodule, batch_key)
-    notes = cdata.qc_feature_sets.notes
+    notes = {} if var_only else cdata.qc_feature_sets.notes
     if notes:
         missing = ", ".join(f"{name!r} ({note})" for name, note in notes.items())
         warnings.warn(
@@ -63,12 +72,12 @@ def calculate_qc_metrics(
             stacklevel=2,
         )
 
-    recipe = QCRecipe.of(cdata, batch_key)
+    recipe = QCRecipe(batch_key=batch_key, var_only=True) if var_only else QCRecipe.of(cdata, batch_key)
     trained = find_trained(cdata, recipe)
-    expected = recipe.build_model(cdata).cell_metric_dtypes()
+    expected = {} if var_only else recipe.build_model(cdata).cell_metric_dtypes()
     if trained is None or any(name not in cdata.obs_computed for name in expected):
         # (the per-cell metrics are not kept in the module: they are computed again if they are not in obs_computed)
-        _fit_onepass_recipes(cdata, recipe, accelerator, key_added=None)
+        _fit_onepass_recipes(cdata, recipe, accelerator, key_added=None, with_defaults=not var_only)
         return
     model = trained.module.model
     assert isinstance(model, QCMetrics)

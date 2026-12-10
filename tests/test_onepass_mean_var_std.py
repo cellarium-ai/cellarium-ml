@@ -169,7 +169,7 @@ def test_load_from_checkpoint_multi_device(tmp_path: Path):
     np.testing.assert_allclose(model.mean_g, loaded_model.mean_g, atol=1e-6)
     np.testing.assert_allclose(model.var_g, loaded_model.var_g, atol=1e-6)
     np.testing.assert_allclose(model.std_g, loaded_model.std_g, atol=1e-6)
-    np.testing.assert_allclose(model.x_m2_bg, loaded_model.x_m2_bg, atol=1e-6)
+    np.testing.assert_allclose(model._m2(), loaded_model._m2(), atol=1e-6)
     assert model.x_size_b.tolist() == loaded_model.x_size_b.tolist()
 
 
@@ -364,8 +364,9 @@ def test_load_moments_from_another_model_with_the_same_batches_or_pooled():
     torch.testing.assert_close(scaled.batch_var_bg, 1e4 * source.batch_var_bg)
 
 
+@pytest.mark.parametrize("variance", [True, False])
 @pytest.mark.parametrize("batch_size", [1, 4])
-def test_per_batch_statistics_multi_device(tmp_path: Path, batch_size: int):
+def test_per_batch_statistics_multi_device(tmp_path: Path, batch_size: int, variance: bool):
     """
     With several devices (TEST_DEVICES=2), every process has other cells of each batch, and its own shifts: the
     processes combine their statistics at the end of the epoch, and every process has those of all the cells.
@@ -382,7 +383,7 @@ def test_per_batch_statistics_multi_device(tmp_path: Path, batch_size: int):
         BoringDatasetSCVI(x, batch_index, var_names), batch_size=batch_size, collate_fn=collate_fn
     )
 
-    model = OnePassMeanVarStd(var_names_g=var_names, n_batch=n_batch, output_path=None)
+    model = OnePassMeanVarStd(var_names_g=var_names, n_batch=n_batch, output_path=None, variance=variance)
     module = CellariumModule(model=model)
     strategy = DDPStrategy(broadcast_buffers=False) if devices > 1 else "auto"
     trainer = pl.Trainer(
@@ -396,10 +397,52 @@ def test_per_batch_statistics_multi_device(tmp_path: Path, batch_size: int):
 
     # every process (not only rank 0) has the statistics of all the cells
     x64 = x.astype(np.float64)
-    expected_mean_bg = np.stack([x64[batch_index == b].mean(0) for b in range(n_batch)])
-    expected_var_bg = np.stack([x64[batch_index == b].var(0, ddof=1) for b in range(n_batch)])
+    expected_sum_bg = np.stack([x64[batch_index == b].sum(0) for b in range(n_batch)])
     assert model.x_size_b.tolist() == np.bincount(batch_index, minlength=n_batch).tolist()
-    np.testing.assert_allclose(model.batch_mean_bg, expected_mean_bg, rtol=1e-6)
-    np.testing.assert_allclose(model.batch_var_bg, expected_var_bg, rtol=1e-6)
+    np.testing.assert_array_equal(model.x_sum_bg, expected_sum_bg)  # integer counts: exact
+    np.testing.assert_allclose(model.batch_mean_bg, expected_sum_bg / model.x_size_b[:, None].numpy(), rtol=1e-6)
     np.testing.assert_allclose(model.mean_g, x64.mean(0), rtol=1e-6)
+    if not variance:
+        with pytest.raises(ValueError, match="variance=False"):
+            model.batch_var_bg
+        return
+    expected_var_bg = np.stack([x64[batch_index == b].var(0, ddof=1) for b in range(n_batch)])
+    np.testing.assert_allclose(model.batch_var_bg, expected_var_bg, rtol=1e-6)
     np.testing.assert_allclose(model.var_g, x64.var(0, ddof=1), rtol=1e-6)
+
+
+@pytest.mark.parametrize("layout", ["dense", "csr", "coo"])
+def test_sums_without_variances(layout: str):
+    """Without variances the sums of a minibatch go straight into those of the batches: exact for integer counts."""
+    rng = np.random.default_rng(0)
+    var_names = np.array(["a", "b", "c", "d"])
+    x = np.rint(_sparse_counts(rng, 40, 4))
+    batch = rng.integers(0, 3, size=40)
+    model = OnePassMeanVarStd(var_names_g=var_names, n_batch=3, output_path=None, variance=False)
+    assert model.x_m2_bg is None
+    for rows in np.array_split(np.arange(40), 3):
+        model(x_ng=_layout(x[rows], layout), var_names_g=var_names, batch_index_n=torch.from_numpy(batch[rows]))
+    expected = np.stack([x[batch == b].sum(0) for b in range(3)])
+    np.testing.assert_array_equal(model.x_sum_bg, expected)
+    np.testing.assert_allclose(model.x_mean_bg, expected / np.bincount(batch)[:, None])
+
+    # the sums of a model with variances serve one without them, not the other way around
+    with_variance = _fit_batches(var_names, [(x, batch)], n_batch=3)
+    without = OnePassMeanVarStd(var_names_g=var_names, n_batch=3, output_path=None, variance=False)
+    without.load_moments_from(with_variance)
+    torch.testing.assert_close(without.x_sum_bg, model.x_sum_bg)
+    with pytest.raises(ValueError, match="no variances"):
+        with_variance.load_moments_from(model)
+
+
+def test_loads_a_checkpoint_of_the_means():
+    """A state dict saved when the model kept the means rather than the sums is converted."""
+    var_names = np.array(["a", "b"])
+    x = np.array([[1.0, 2.0], [3.0, 5.0], [4.0, 0.0]], dtype=np.float32)
+    source = _fit_batches(var_names, [(x, np.array([0, 0, 1]))], n_batch=2)
+    old = {"x_size_b": source.x_size_b, "x_mean_bg": source.x_mean_bg, "x_m2_bg": source.x_m2_bg}
+    old.update({name: value for name, value in source.state_dict().items() if name not in ("x_sum_bg",)})
+    loaded = OnePassMeanVarStd(var_names_g=var_names, n_batch=2, output_path=None)
+    loaded.load_state_dict(old)
+    torch.testing.assert_close(loaded.x_sum_bg, source.x_sum_bg)
+    torch.testing.assert_close(loaded.batch_var_bg, source.batch_var_bg)
