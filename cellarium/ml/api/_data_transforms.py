@@ -299,19 +299,22 @@ class QCRecipe:
     """
     A :class:`~cellarium.ml.models.QCMetrics` of the raw counts of all the features, with the feature types and the
     sets of genes of the data (see :meth:`of`): per-feature metrics, per ``batch_key`` if it is given, and per-cell
-    metrics.
+    metrics (unless ``var_only``).
 
     Attributes:
         feature_types: The type of each kind of feature that is not a gene, with the names of its features.
         feature_sets: The sets of genes whose fraction of each cell's gene count is computed, with their genes.
         guides: The CRISPR guide features.
         batch_key: The ``obs`` column of the batches, for the number of batches in which each feature is detected.
+        var_only: The per-feature metrics only, which do not depend on the feature types, sets and guides (those
+            fields are not used).
     """
 
     feature_types: tuple[tuple[str, tuple[str, ...]], ...] = ()
     feature_sets: tuple[tuple[str, tuple[str, ...]], ...] = ()
     guides: tuple[str, ...] = ()
     batch_key: str | None = None
+    var_only: bool = False
 
     @classmethod
     def of(cls, cdata: CellariumData, batch_key: str | None = None) -> "QCRecipe":
@@ -340,6 +343,13 @@ class QCRecipe:
         self, cdata: CellariumData, accumulator_dtype: Literal["float32", "float64"] = "float64"
     ) -> QCMetrics:
         var_names_g = np.asarray(cdata.datamodule.var_names_g)
+        if self.var_only:
+            return QCMetrics(
+                var_names_g=var_names_g,
+                n_batch=_n_batch(cdata, self.batch_key),
+                n_obs=None,
+                accumulator_dtype=accumulator_dtype,
+            )
         names = pd.Index(var_names_g.astype(str))
         types_g = np.full(len(names), "", dtype=object)  # (the type of a gene is not used)
         is_gene_g = np.ones(len(names), dtype=bool)
@@ -364,8 +374,15 @@ class QCRecipe:
         return CellariumModule(model=self.build_model(cdata, accumulator_dtype))
 
     def is_served_by(self, other: Any) -> bool:
-        """The metrics of the same features and sets serve, those of batches also serve a recipe without them."""
+        """
+        The metrics of the same features and sets serve, those of batches also serve a recipe without them. Any
+        metrics (of the batches, if any) serve the per-feature metrics of ``var_only``, which serve nothing else.
+        """
         if not isinstance(other, QCRecipe) or (self.batch_key is not None and other.batch_key != self.batch_key):
+            return False
+        if self.var_only:
+            return True
+        if other.var_only:
             return False
         return (other.feature_types, other.feature_sets, other.guides) == (
             self.feature_types,
@@ -375,12 +392,16 @@ class QCRecipe:
 
     def fingerprint(self) -> str:
         """A short description of the metrics, for the record of what was computed."""
+        batches = f" by {self.batch_key}" if self.batch_key else ""
+        if self.var_only:
+            return "qc_metrics of the features" + batches
         sets = ", ".join(f"{name} ({len(members)} genes)" for name, members in self.feature_sets)
-        return "qc_metrics" + (f" with {sets}" if sets else "") + (f" by {self.batch_key}" if self.batch_key else "")
+        return "qc_metrics" + (f" with {sets}" if sets else "") + batches
 
     def key(self) -> str:
         """The key of the fitted module in ``cdata.trained_modules``."""
-        return "qc_metrics" + ("" if self.batch_key is None else f"_by_{self.batch_key}")
+        batches = "" if self.batch_key is None else f"_by_{self.batch_key}"
+        return "qc_metrics" + ("_var" if self.var_only else "") + batches
 
 
 def default_recipes(cdata: CellariumData) -> tuple["OnePassRecipe | QCRecipe", ...]:
@@ -625,16 +646,18 @@ def _fit_onepass_recipes(
     key_added: str | None,
     also: Sequence[BundleRecipe] = (),
     accumulator_dtype: Literal["float32", "float64"] | None = None,
+    with_defaults: bool = True,
 ) -> TrainedModule:
     """
-    Fit ``recipe``, and in the same pass the recipes ``also`` (which need the same data fields as ``recipe``) and
-    the :func:`default_recipes` that are not fit yet (and that are not served by one fit in the pass), and store each
-    in ``cdata.trained_modules``: ``recipe`` under ``key_added`` (or its key), the others under their keys. The metrics
-    of the QC metrics are put in ``cdata`` (see :func:`store_qc_results`). If the fit is interrupted, nothing is stored.
-    The accumulators are ``accumulator_dtype``, or else those of :func:`accumulator_dtype_for` the accelerator.
+    Fit ``recipe``, and in the same pass the recipes ``also`` (which need the same data fields as ``recipe``) and,
+    if ``with_defaults``, the :func:`default_recipes` that are not fit yet (and that are not served by one fit in the
+    pass), and store each in ``cdata.trained_modules``: ``recipe`` under ``key_added`` (or its key), the others under
+    their keys. The metrics of the QC metrics are put in ``cdata`` (see :func:`store_qc_results`). If the fit is
+    interrupted, nothing is stored. The accumulators are ``accumulator_dtype``, or else those of
+    :func:`accumulator_dtype_for` the accelerator.
     """
     recipes: list[BundleRecipe] = [recipe]
-    for extra in [*also, *default_recipes(cdata)]:
+    for extra in [*also, *(default_recipes(cdata) if with_defaults else ())]:
         if extra in recipes or any(extra.is_served_by(r) for r in recipes) or find_trained(cdata, extra) is not None:
             continue
         if extra.batch_key is not None and extra.batch_keys() != recipe.batch_keys():

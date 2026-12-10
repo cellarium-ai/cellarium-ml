@@ -107,6 +107,33 @@ def test_the_entropy_of_cells_of_few_counts():
     assert entropy[1] == 0 and np.isnan(entropy[2])
 
 
+@pytest.mark.parametrize("n_batch", [1, 2])
+def test_stored_zeros_are_not_detections(n_batch: int):
+    genes = np.array(["a", "b", "c", "d"])
+    # cell 1 has a stored zero among its counts, and cell 2 only stored zeros
+    with_zeros = scipy.sparse.csr_matrix(
+        (np.array([2.0, 1.0, 0.0, 3.0, 0.0, 0.0, 1.0], dtype=np.float32), [0, 2, 1, 3, 0, 2, 3], [0, 2, 4, 6, 7]),
+        shape=(4, 4),
+    )
+    without_zeros = with_zeros.copy()
+    without_zeros.eliminate_zeros()
+    batch_index_n = torch.tensor([0, 1, 1, 0]) if n_batch > 1 else None
+
+    def fit(x: scipy.sparse.csr_matrix) -> QCMetrics:
+        model = QCMetrics(var_names_g=genes, feature_sets={"ab": ["a", "b"]}, n_batch=n_batch, n_obs=4)
+        x_ng = to_torch_sparse_csr(x)
+        model(x_ng=x_ng, var_names_g=genes, batch_index_n=batch_index_n, row_indices_n=torch.arange(4))
+        return model
+
+    model, expected = fit(with_zeros), fit(without_zeros)
+    assert (with_zeros.data == 0).sum() == 3 and (without_zeros.data == 0).sum() == 0
+    np.testing.assert_array_equal(model.n_cells_nonzero_bg.numpy(), expected.n_cells_nonzero_bg.numpy())
+    np.testing.assert_array_equal(model.total_count_g.numpy(), expected.total_count_g.numpy())
+    np.testing.assert_array_equal(model.feature_metrics()["n_cells_nonzero"], (without_zeros.toarray() > 0).sum(0))
+    for name, values in expected._cell_chunks[0][1].items():
+        np.testing.assert_array_equal(model._cell_chunks[0][1][name], values, err_msg=name)
+
+
 @pytest.mark.parametrize("layout", ["csr", "coo"])
 @pytest.mark.parametrize("ordering", [True, False])
 def test_filter_of_sparse_tensors_on_the_device_path(layout: str, ordering: bool):

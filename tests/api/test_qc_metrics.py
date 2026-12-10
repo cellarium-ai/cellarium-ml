@@ -193,6 +193,33 @@ def test_the_number_of_batches_in_which_a_feature_is_detected(qc_cdata, counts):
     assert "qc_metrics_by_batch" in qc_cdata.trained_modules
 
 
+def test_var_only_computes_the_per_feature_metrics_alone_in_a_pass_of_their_own(qc_cdata, counts, fits):
+    calculate_qc_metrics(qc_cdata, batch_key="batch", accelerator="cpu", var_only=True)
+    assert [[recipe.key() for recipe in recipes] for recipes in fits] == [["qc_metrics_var_by_batch"]]
+    assert not qc_cdata.obs_computed
+    var = qc_cdata.var_computed
+    np.testing.assert_allclose(var["total_count"], counts.sum(0), rtol=1e-6)
+    np.testing.assert_allclose(var["mean_count_per_cell"], counts.mean(0), rtol=1e-6)
+    np.testing.assert_array_equal(var["n_cells_nonzero"], (counts > 0).sum(0))
+    in_a = np.arange(len(counts)) % 2 == 0
+    expected = (counts[in_a] > 0).any(0).astype(int) + (counts[~in_a] > 0).any(0).astype(int)
+    np.testing.assert_array_equal(var["n_batches_nonzero_by_batch"], expected)
+
+
+def test_var_only_is_served_by_any_metrics_and_serves_no_others(qc_cdata, fits):
+    calculate_qc_metrics(qc_cdata, accelerator="cpu")
+    calculate_qc_metrics(qc_cdata, accelerator="cpu", var_only=True)
+    assert len(fits) == 1  # nothing read again
+
+    # the metrics of no batches do not serve those of batches; the per-feature metrics do not serve the per-cell ones
+    calculate_qc_metrics(qc_cdata, batch_key="batch", accelerator="cpu", var_only=True)
+    calculate_qc_metrics(qc_cdata, batch_key="batch", accelerator="cpu")
+    assert [[recipe.key() for recipe in recipes] for recipes in fits[1:]] == [
+        ["qc_metrics_var_by_batch"],
+        ["qc_metrics_by_batch"],
+    ]
+
+
 def test_a_view_keeps_the_per_cell_metrics_but_not_the_per_feature_ones(qc_cdata, counts):
     calculate_qc_metrics(qc_cdata, accelerator="cpu")
     view = qc_cdata[np.arange(0, 40, 3)]

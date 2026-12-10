@@ -286,7 +286,11 @@ def sparse_rows_cols_values(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     values = sparse_values(x)
     if x.layout == torch.sparse_csr:
         crow = x.crow_indices()
-        row = torch.repeat_interleave(torch.arange(x.shape[0], device=x.device), crow[1:] - crow[:-1])
+        if x.device.type == "cpu":
+            # numpy's repeat is several times faster than torch's repeat_interleave on the cpu (and is not copied)
+            row = torch.from_numpy(np.repeat(np.arange(x.shape[0], dtype=np.int64), np.diff(crow.numpy())))
+        else:
+            row = torch.repeat_interleave(torch.arange(x.shape[0], device=x.device), crow[1:] - crow[:-1])
         return row, x.col_indices(), values
     indices = x._indices()
     return indices[0], indices[1], values
