@@ -6,10 +6,13 @@ Command line interface for Cellarium ML.
 """
 
 import copy
+import io
 import os
 import sys
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, redirect_stderr
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache
 from operator import attrgetter
@@ -29,6 +32,9 @@ from cellarium.ml import CellariumAnnDataDataModule, CellariumModule, CellariumP
 from cellarium.ml.utilities.data import AnnDataField, collate_fn
 
 cached_loaders: dict[Callable[[str], Any] | str, Callable[[str], Any]] = {}
+
+# whether the cli of a model runs its subcommand (False: parse and instantiate only, see `check_config`)
+_RUN_SUBCOMMAND: ContextVar[bool] = ContextVar("_RUN_SUBCOMMAND", default=True)
 
 
 def _resolve_loader(loader_fn: Callable[[str], Any] | str) -> Callable[[str], Any]:
@@ -254,6 +260,19 @@ def compute_n_obs(data: CellariumAnnDataDataModule) -> int:
     return data.dadc.n_obs
 
 
+def compute_batch_size(data: CellariumAnnDataDataModule) -> int:
+    """
+    Compute the batch size from the data.
+
+    Args:
+        data: A :class:`CellariumAnnDataDataModule` instance.
+
+    Returns:
+        Number of cells in a minibatch.
+    """
+    return data.batch_size
+
+
 def compute_n_vars(data: CellariumAnnDataDataModule) -> int:
     """
     Compute the number of observations in the data.
@@ -346,8 +365,6 @@ def compute_var_names_g(
     """
     import scipy.sparse
 
-    from cellarium.ml.transforms.densify import Densify
-
     adata = data.dadc[0]
     batch = tree_map(lambda field: field(adata), data.batch_keys)
     # Transforms may have been instantiated under torch.device("meta") by Lightning CLI
@@ -385,17 +402,8 @@ def compute_var_names_g(
                     "  (2) Switch to `convert_fn: cellarium.ml.utilities.data.to_torch_sparse_csr` and add "
                     "`Densify` as the first entry in `model.transforms`.\n"
                 )
-        if isinstance(x_ng, torch.Tensor) and x_ng.is_sparse_csr:
-            has_densify = any(isinstance(t, Densify) for t in all_transforms)
-            if not has_densify:
-                raise ValueError(
-                    "Configuration Error: x_ng is a torch.sparse_csr_tensor but no `Densify` transform "
-                    "was found in the combined cpu_transforms + transforms list.\n"
-                    "`Densify` must be the first entry in `model.transforms` to convert "
-                    "torch.sparse_csr_tensor to dense before any dense-only transforms run.\n\n"
-                    "Add to model.transforms (as first item):\n"
-                    "  - cellarium.ml.transforms.Densify\n"
-                )
+        # (a torch sparse x_ng without Densify is checked against the model by _validate_sparse_config: some
+        # models take it as it is)
 
     pipeline = CellariumPipeline(all_transforms)
     try:
@@ -497,11 +505,23 @@ def _get_transform_name(transform_spec: Any) -> str | None:
     return None
 
 
-def _validate_sparse_config(config: dict[Any, Any] | Namespace) -> list[str]:
+def _accepts_sparse_x_ng(model_class_path: str | None) -> bool:
+    """Whether the model class at ``model_class_path`` takes a sparse ``x_ng`` (see ``CellariumModel``)."""
+    if not model_class_path:
+        return False
+    try:
+        model_class = import_object(model_class_path)
+    except (ImportError, AttributeError, ValueError):
+        return False
+    return bool(getattr(model_class, "accepts_sparse_x_ng", False))
+
+
+def _validate_sparse_config(config: dict[Any, Any] | Namespace, model_class_path: str | None = None) -> list[str]:
     """
     Validate sparse data path configuration.
     Raises ValueError for fatal misconfigurations, returns list of advisory warnings.
-    Checks for common misconfigurations like Filter in wrong transform list.
+    Checks for common misconfigurations like Filter in wrong transform list. A sparse ``x_ng`` may reach the model
+    without ``Densify`` if the model takes it (``model_class_path``, or the ``model.model.class_path`` of the config).
     """
     warnings_list: list[str] = []
 
@@ -556,8 +576,15 @@ def _validate_sparse_config(config: dict[Any, Any] | Namespace) -> list[str]:
                 "`Densify` is the first entry in `model.transforms`.\n"
             )
 
-        # error: Sparse path without Densify
-        if convert_fn_name in ("keep_sparse", "to_torch_sparse_csr") and "Densify" not in transform_names:
+        # error: Sparse path without Densify (unless the model takes sparse counts)
+        model_spec = model_config.get("model") or {}
+        if isinstance(model_spec, (dict, Namespace)) and model_spec.get("class_path"):
+            model_class_path = model_spec.get("class_path")
+        if (
+            convert_fn_name in ("keep_sparse", "to_torch_sparse_csr")
+            and "Densify" not in transform_names
+            and not _accepts_sparse_x_ng(model_class_path)
+        ):
             raise ValueError(
                 f"Configuration Error: Using sparse data path ({convert_fn_name}) but `Densify` not found in "
                 f"`model.transforms`.\n"
@@ -696,6 +723,7 @@ def lightning_cli_factory(
                 CellariumAnnDataDataModule,
                 trainer_defaults=trainer_defaults,
                 args=args,
+                run=_RUN_SUBCOMMAND.get(),
             )
 
         def _add_instantiators(self) -> None:
@@ -716,7 +744,7 @@ def lightning_cli_factory(
                     )
             # Validate sparse data path configuration (pass subcommand-scoped config)
             subcommand_config = self.config.get(cast(str, self.subcommand), {})
-            sparse_config_warnings = _validate_sparse_config(subcommand_config)
+            sparse_config_warnings = _validate_sparse_config(subcommand_config, model_class_path)
             for warning_msg in sparse_config_warnings:
                 warnings.warn(warning_msg, UserWarning)
             return super().before_instantiate_classes()
@@ -808,9 +836,11 @@ def geometric_sketch(args: ArgsType = None) -> None:
     CLI to run the :class:`cellarium.ml.models.StreamingPlaidGeometricSketch` model.
 
     Streams cells in a single pass and retains a geometrically diverse sketch by
-    partitioning gene-expression space with locality-sensitive hashing (LSH).  At most
-    ``max_cells_per_bucket`` cells are kept per LSH bucket via reservoir sampling.
-    Training stops after one epoch regardless of ``max_epochs``.
+    partitioning the (embedding) space with a plaid grid that is coarsened whenever more than
+    ``target_voxels`` voxels are occupied.  At most ``max_cells_per_bucket`` cells are kept per
+    voxel via reservoir sampling, and if ``target_n_cells`` is given the sketch stored in
+    ``sketch_obs_names`` at the end has exactly that many cells.  The sketch is kept in tensors on the
+    trainer's device.  Training stops after one epoch regardless of ``max_epochs``.
 
     The ``obs_names_n`` batch key is required so that cell IDs are stored alongside
     expression data.  ``var_names_g`` is derived automatically from the data
@@ -828,8 +858,9 @@ def geometric_sketch(args: ArgsType = None) -> None:
             --data.batch_keys.obs_names_n.attr obs_names \
             --data.batch_size 512 \
             --data.num_workers 4 \
-            --model.model.init_args.n_bits 12 \
-            --model.model.init_args.max_cells_per_bucket 100 \
+            --model.model.init_args.target_voxels 200000 \
+            --model.model.init_args.max_cells_per_bucket 2 \
+            --model.model.init_args.target_n_cells 100000 \
             --trainer.accelerator gpu \
             --trainer.devices 1 \
             --trainer.default_root_dir runs/sketch
@@ -882,6 +913,12 @@ def hvg_seurat_v3(args: ArgsType = None) -> None:
             --data.num_workers 4 \
             --trainer.accelerator gpu \
             --trainer.devices 1
+
+    If a ``onepass_mean_var_std`` run has already computed the mean and variance of the same raw counts (with no
+    transforms but ``Densify``, and the same ``batch_index_n``, or any batches if this run has none), pass its
+    checkpoint to skip the first epoch::
+
+        --model.model.init_args.onepass_checkpoint runs/onepass/checkpoints/epoch=0-step=100.ckpt
 
     Args:
         args: Arguments to parse. If ``None`` the arguments are taken from ``sys.argv``.
@@ -995,6 +1032,52 @@ def logistic_regression(args: ArgsType = None) -> None:
             ),
             LinkArguments("data", "model.model.init_args.n_obs", compute_n_obs),
             LinkArguments("data", "model.model.init_args.y_categories", compute_y_categories),
+        ],
+    )
+    cli(args=args)
+
+
+@register_model
+def nmf(args: ArgsType = None) -> None:
+    r"""
+    CLI to run the :class:`cellarium.ml.models.OnlineNonNegativeMatrixFactorization` model.
+
+    Args:
+        args: Arguments to parse. If ``None`` the arguments are taken from ``sys.argv``.
+    """
+
+    cli = lightning_cli_factory(
+        "cellarium.ml.models.OnlineNonNegativeMatrixFactorization",
+        link_arguments=[
+            LinkArguments(
+                ("model.cpu_transforms", "model.transforms", "data"),
+                "model.model.init_args.var_names_g",
+                compute_var_names_g,
+            )
+        ],
+    )
+    cli(args=args)
+
+
+@register_model
+def amortized_nmf(args: ArgsType = None) -> None:
+    r"""
+    CLI to run the :class:`cellarium.ml.models.AmortizedOnlineNonNegativeMatrixFactorization` model.
+
+    Args:
+        args: Arguments to parse. If ``None`` the arguments are taken from ``sys.argv``.
+    """
+
+    cli = lightning_cli_factory(
+        "cellarium.ml.models.AmortizedOnlineNonNegativeMatrixFactorization",
+        link_arguments=[
+            LinkArguments(
+                ("model.cpu_transforms", "model.transforms", "data"),
+                "model.model.init_args.var_names_g",
+                compute_var_names_g,
+            ),
+            LinkArguments("data", "model.model.init_args.total_n_cells", compute_n_obs),
+            LinkArguments("data", "model.model.init_args.batch_size", compute_batch_size),
         ],
     )
     cli(args=args)
@@ -1221,6 +1304,77 @@ def scanvi(args: ArgsType = None) -> None:
 
 
 @register_model
+def scarches(args: ArgsType = None) -> None:
+    r"""
+    CLI to run the :class:`cellarium.ml.models.ScArches` model.
+
+    Fine-tunes a trained :class:`~cellarium.ml.models.SingleCellVariationalInference` model on
+    new-batch cells using scArches (single-cell Architectural Surgery) [1].  All pretrained
+    weights are frozen; only the new per-batch bias parameters are trained.
+
+    The pretrained scVI model must be supplied via a ``!CheckpointLoader`` YAML block.  The
+    number of new batches (``n_new_batch``) is inferred automatically from the
+    ``batch_index_n`` batch key in ``data.batch_keys``.  The new data is assumed to contain
+    **only** batches that were not present during scVI training; its batch indices are
+    query-local (``0 .. n_new_batch - 1``, as produced by ``categories_to_codes``) and are
+    shifted internally past the original batches.  A pretrained scANVI checkpoint can be
+    supplied in the same way; ``cell_type_labels_n`` is optional (cells without labels are
+    treated as unlabeled).  BatchNorm layers are kept frozen; dropout is unchanged.
+
+    Example config (saved as ``scarches.yaml``)::
+
+        model:
+          model:
+            class_path: cellarium.ml.models.ScArches
+            init_args:
+              pretrained_scvi:
+                !CheckpointLoader
+                file_path: /path/to/scvi.ckpt
+                attr: model
+          optim_fn: torch.optim.Adam
+        data:
+          dadc:
+            class_path: cellarium.ml.data.DistributedAnnDataCollection
+            init_args:
+              filenames: /path/to/new_data_{0..N}.h5ad
+              shard_size: 100
+              max_cache_size: 2
+          batch_keys:
+            x_ng:
+              attr: X
+              convert_fn: cellarium.ml.utilities.data.densify
+            var_names_g:
+              attr: var_names
+            batch_index_n:
+              attr: obs
+              key: <new_batch_column>
+              convert_fn: cellarium.ml.utilities.data.categories_to_codes
+          batch_size: 50
+        trainer:
+          max_steps: 1000
+
+    Example run::
+
+        cellarium-ml scarches fit --config scarches.yaml
+
+    **References:**
+
+    1. `Query to reference single-cell integration with transfer learning (Lotfollahi et al.)
+       <https://www.nature.com/articles/s41587-021-01001-7>`_.
+
+    Args:
+        args: Arguments to parse. If ``None`` the arguments are taken from ``sys.argv``.
+    """
+    cli = lightning_cli_factory(
+        "cellarium.ml.models.ScArches",
+        link_arguments=[
+            LinkArguments("data", "model.model.init_args.n_new_batch", compute_batch_index_n_categories),
+        ],
+    )
+    cli(args=args)
+
+
+@register_model
 def tdigest(args: ArgsType = None) -> None:
     r"""
     CLI to run the :class:`cellarium.ml.models.TDigest` model.
@@ -1424,14 +1578,50 @@ def main(args: ArgsType = None) -> None:
             raise ValueError("'model_name' must be specified after cellarium-ml")
         model_name = args.pop(0)
 
+    model_cli = _registered_model_cli(model_name)
+    with _cli_warnings_filtered():
+        model_cli(args)  # run the model
+
+
+def _registered_model_cli(model_name: str) -> Callable[[ArgsType], None]:
     if model_name not in REGISTERED_MODELS:
         raise ValueError(f"'model_name' must be one of {list(REGISTERED_MODELS.keys())}. Got '{model_name}'")
-    model_cli = REGISTERED_MODELS[model_name]
+    return REGISTERED_MODELS[model_name]
+
+
+@contextmanager
+def _cli_warnings_filtered() -> Iterator[None]:
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Transforming to str index.")
         warnings.filterwarnings("ignore", message="LightningCLI's args parameter is intended to run from within Python")
         warnings.filterwarnings("ignore", message="Your `IterableDataset` has `__len__` defined.")
-        model_cli(args)  # run the model
+        yield
+
+
+def check_config(model_name: str, config_path: str) -> None:
+    """
+    Parse the config file ``config_path`` as ``cellarium-ml <model_name> fit --config <config_path>`` does, and
+    instantiate the model, the data and the trainer as it does, but do not train: so that a config that the command
+    would reject is found before the command is run. This opens the data and reads one cell of it (to derive the
+    genes of the model), and seeds nothing.
+
+    Raises:
+        ValueError: If the command would reject the config.
+    """
+    model_cli = _registered_model_cli(model_name)
+    token = _RUN_SUBCOMMAND.set(False)
+    errors = io.StringIO()
+    try:
+        with _cli_warnings_filtered(), redirect_stderr(errors):
+            model_cli(["--config", config_path, "--seed_everything", "false"])
+    except SystemExit as error:  # how the parser rejects a config, after it writes why to stderr
+        raise ValueError(
+            f"`cellarium-ml {model_name} fit` rejects the config {config_path}:\n{errors.getvalue().strip()}"
+        ) from error
+    finally:
+        _RUN_SUBCOMMAND.reset(token)
+        # the files that configs load may have changed by the time a config is checked again
+        cached_loaders.clear()
 
 
 if __name__ == "__main__":

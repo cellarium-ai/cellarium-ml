@@ -17,6 +17,7 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 import scipy
+import scipy.sparse
 import torch
 from anndata import AnnData
 from torch.utils._pytree import tree_map
@@ -164,6 +165,19 @@ def series_to_str_list(x: pd.Series) -> list[str]:
     return x.astype(str).to_list()
 
 
+def read_indexed_csv_as_dataframe(file_path: str) -> pd.DataFrame:
+    """
+    Read a CSV file into a pandas DataFrame with the first column as the index.
+
+    Args:
+        file_path: Path to the CSV file.
+
+    Returns:
+        A pandas DataFrame with the first column as the index.
+    """
+    return pd.read_csv(file_path, index_col=0)
+
+
 def keep_sparse(x: scipy.sparse.spmatrix) -> scipy.sparse.spmatrix:
     """
     Identity function for scipy sparse matrices.
@@ -183,6 +197,10 @@ def keep_sparse(x: scipy.sparse.spmatrix) -> scipy.sparse.spmatrix:
     return x
 
 
+def to_float_tensor(s: pd.Series) -> torch.Tensor:
+    return torch.from_numpy(s.to_numpy()).float()
+
+
 def to_torch_sparse_csr(x: scipy.sparse.spmatrix) -> torch.Tensor:
     """
     Convert a scipy sparse matrix to a :class:`torch.sparse_csr_tensor` (float32, CPU).
@@ -191,8 +209,10 @@ def to_torch_sparse_csr(x: scipy.sparse.spmatrix) -> torch.Tensor:
     :class:`~cellarium.ml.transforms.Filter` cpu_transform is in the pipeline and the full
     (unfiltered) gene set should still be transferred sparsely.  The resulting
     :class:`torch.sparse_csr_tensor` is placed in shared memory by dataloader workers
-    for zero-copy transfer to the main process, then moved to GPU and densified by
-    :class:`~cellarium.ml.transforms.Densify`.
+    for zero-copy transfer to the main process, then moved to GPU and either densified by
+    :class:`~cellarium.ml.transforms.Densify` or used as it is by the transforms and models that take
+    sparse counts (:class:`~cellarium.ml.transforms.NormalizeTotal`, :class:`~cellarium.ml.transforms.Log1p`,
+    :class:`~cellarium.ml.models.OnePassMeanVarStd`, :class:`~cellarium.ml.models.HVGSeuratV3`).
 
     Args:
         x: Sparse matrix.  Converted to CSR format if not already.
@@ -219,6 +239,170 @@ def to_torch_sparse_csr(x: scipy.sparse.spmatrix) -> torch.Tensor:
         )
 
 
+def to_torch_sparse_coo(x: scipy.sparse.spmatrix) -> torch.Tensor:
+    """
+    Convert a scipy sparse matrix to a coalesced :class:`torch.sparse_coo_tensor` (float32, CPU).
+
+    Use as ``convert_fn`` for :class:`~cellarium.ml.utilities.data.AnnDataField` on the MPS
+    accelerator, which has no kernel to move a :class:`torch.sparse_csr_tensor` onto an ``mps``
+    device (``to_torch_sparse_csr`` raises ``NotImplementedError`` there). Sparse COO tensors,
+    by contrast, can be moved to ``mps`` and densified on-device, so this keeps the dataloader
+    -> GPU transfer sparse instead of densifying on CPU. Densified by
+    :class:`~cellarium.ml.transforms.Densify`, same as ``to_torch_sparse_csr``.
+
+    The matrix must be in scipy's canonical format (the column indices of each row strictly increasing: sorted, and
+    without duplicates), as the matrices of deltacells datasets and of h5ad files normally are. Its entries are then
+    already in the order of a coalesced tensor, so the tensor is marked coalesced rather than coalesced by sorting
+    them (which takes ten times longer). The models that read the sparse counts check the format (see
+    :class:`~cellarium.ml.models.OnePassMeanVarStd`).
+
+    Args:
+        x: Sparse matrix in canonical format.  Converted to CSR (which it normally is already) and then to COO, so
+            that the entries are in row-major order.
+
+    Returns:
+        A :class:`torch.sparse_coo_tensor` on CPU, marked coalesced.
+    """
+    coo = x.tocsr().tocoo()
+    indices = torch.from_numpy(np.vstack([coo.row, coo.col]).astype(np.int64))
+    values = torch.from_numpy(coo.data.astype(np.float32, copy=False))
+    return torch.sparse_coo_tensor(
+        indices, values, size=coo.shape, dtype=torch.float32, device="cpu", is_coalesced=True
+    )
+
+
+def sparse_rows_cols_values(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    The row index, column index and value of each stored entry of a sparse CSR or COO tensor, on its device, in the
+    order that they are stored (for a COO tensor that is not coalesced, its entries as they are).
+
+    Args:
+        x: A 2-d tensor with ``torch.sparse_csr`` or ``torch.sparse_coo`` layout.
+
+    Returns:
+        ``(row, col, values)``, each of length ``nnz``. ``row`` is int64; ``col`` has the dtype of the tensor's
+        column indices (int32 for :func:`to_torch_sparse_csr`).
+    """
+    values = sparse_values(x)
+    if x.layout == torch.sparse_csr:
+        crow = x.crow_indices()
+        if x.device.type == "cpu":
+            # numpy's repeat is several times faster than torch's repeat_interleave on the cpu (and is not copied)
+            row = torch.from_numpy(np.repeat(np.arange(x.shape[0], dtype=np.int64), np.diff(crow.numpy())))
+        else:
+            row = torch.repeat_interleave(torch.arange(x.shape[0], device=x.device), crow[1:] - crow[:-1])
+        return row, x.col_indices(), values
+    indices = x._indices()
+    return indices[0], indices[1], values
+
+
+def sparse_values(x: torch.Tensor) -> torch.Tensor:
+    """
+    The stored values of a sparse CSR or COO tensor (for a COO tensor that is not coalesced, its entries as they are),
+    in the order of :func:`sparse_rows_cols_values`.
+
+    Args:
+        x: A 2-d tensor with ``torch.sparse_csr`` or ``torch.sparse_coo`` layout.
+    """
+    if x.layout == torch.sparse_csr:
+        return x.values()
+    if x.layout == torch.sparse_coo:
+        return x._values()
+    raise ValueError(f"Expected a tensor with `torch.sparse_csr` or `torch.sparse_coo` layout. Got {x.layout}")
+
+
+def sparse_with_values(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """
+    A sparse tensor with the layout, shape and indices of ``x`` and the stored values ``values`` (in the order of
+    :func:`sparse_rows_cols_values`). Use it for an operation that maps zero to zero, done on the values only.
+
+    Args:
+        x: A 2-d tensor with ``torch.sparse_csr`` or ``torch.sparse_coo`` layout.
+        values: The new values, one for each stored entry of ``x``.
+    """
+    with warnings.catch_warnings(), torch.sparse.check_sparse_tensor_invariants(False):
+        warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta state")
+        if x.layout == torch.sparse_csr:
+            return torch.sparse_csr_tensor(x.crow_indices(), x.col_indices(), values, size=x.shape)
+        if x.layout == torch.sparse_coo:
+            return torch.sparse_coo_tensor(x._indices(), values, size=x.shape, is_coalesced=x.is_coalesced())
+    raise ValueError(f"Expected a tensor with `torch.sparse_csr` or `torch.sparse_coo` layout. Got {x.layout}")
+
+
+def to_scipy_csr(x: torch.Tensor) -> scipy.sparse.csr_matrix:
+    """
+    Convert a CPU :class:`torch.sparse_csr_tensor` to a :class:`scipy.sparse.csr_matrix`.
+
+    The underlying ``crow_indices``, ``col_indices``, and ``values`` buffers are wrapped as
+    numpy arrays without copying, so this is cheap enough to use as a stepping stone for
+    operations (e.g. column indexing) that torch's sparse CSR support does not implement.
+
+    Args:
+        x: A CPU tensor with ``torch.sparse_csr`` layout.
+
+    Returns:
+        A :class:`scipy.sparse.csr_matrix` view of ``x``.
+    """
+    if x.layout != torch.sparse_csr:
+        raise ValueError(f"Expected a tensor with `torch.sparse_csr` layout. Got {x.layout}")
+    if x.device.type != "cpu":
+        raise ValueError(f"`to_scipy_csr` only supports CPU tensors. Got device {x.device}")
+    return scipy.sparse.csr_matrix(
+        (x.values().numpy(), x.col_indices().numpy(), x.crow_indices().numpy()),
+        shape=tuple(x.shape),
+    )
+
+
+def to_scipy_coo(x: torch.Tensor) -> scipy.sparse.coo_matrix:
+    """
+    Convert a CPU, coalesced :class:`torch.sparse_coo_tensor` to a :class:`scipy.sparse.coo_matrix`.
+
+    The underlying ``indices`` and ``values`` buffers are wrapped as numpy arrays without
+    copying, so this is cheap enough to use as a stepping stone for operations (e.g. column
+    indexing) that torch's sparse COO support does not implement.
+
+    Args:
+        x: A CPU, coalesced tensor with ``torch.sparse_coo`` layout.
+
+    Returns:
+        A :class:`scipy.sparse.coo_matrix` view of ``x``.
+    """
+    if x.layout != torch.sparse_coo:
+        raise ValueError(f"Expected a tensor with `torch.sparse_coo` layout. Got {x.layout}")
+    if x.device.type != "cpu":
+        raise ValueError(f"`to_scipy_coo` only supports CPU tensors. Got device {x.device}")
+    if not x.is_coalesced():
+        x = x.coalesce()
+    indices = x.indices().numpy()
+    return scipy.sparse.coo_matrix(
+        (x.values().numpy(), (indices[0], indices[1])),
+        shape=tuple(x.shape),
+    )
+
+
+def sparse_tensor_to_scipy_csr(x: torch.Tensor) -> scipy.sparse.csr_matrix:
+    """
+    Convert a CPU sparse torch tensor, in either layout a dataloader produces, to a
+    :class:`scipy.sparse.csr_matrix`.
+
+    A :class:`torch.sparse_csr_tensor` (:func:`to_torch_sparse_csr`) is wrapped without copying, see
+    :func:`to_scipy_csr`. A :class:`torch.sparse_coo_tensor` (:func:`to_torch_sparse_coo`, used on the
+    ``mps`` accelerator, which has no sparse CSR support) is converted, which copies the data once.
+    Use this when the code should not care which of the two layouts it receives.
+
+    Args:
+        x: A CPU tensor with ``torch.sparse_csr`` or ``torch.sparse_coo`` layout.
+
+    Returns:
+        A :class:`scipy.sparse.csr_matrix` with the contents of ``x``.
+    """
+    if x.layout == torch.sparse_csr:
+        return to_scipy_csr(x)
+    if x.layout == torch.sparse_coo:
+        return to_scipy_coo(x).tocsr()
+    raise ValueError(f"Expected a tensor with `torch.sparse_csr` or `torch.sparse_coo` layout. Got {x.layout}")
+
+
 def categories_to_codes(x: pd.Series | pd.DataFrame) -> np.ndarray:
     """
     Convert a pandas Series or DataFrame of categorical data to a numpy array of codes.
@@ -234,6 +418,34 @@ def categories_to_codes(x: pd.Series | pd.DataFrame) -> np.ndarray:
         return x.apply(lambda col: col.cat.codes).to_numpy(dtype=np.int32)
     else:
         return np.asarray(x.cat.codes, dtype=np.int32)
+
+
+def batch_categories_to_codes(x: pd.Series) -> np.ndarray:
+    """
+    The codes of a categorical batch column, like :func:`categories_to_codes`, but with a clear error if the column is
+    not categorical, or if some of these cells have no batch (a missing value, which would be code ``-1``). The check
+    is on the cells of each batch as they are read, so it costs no pass of its own.
+
+    Args:
+        x: The batch column of some cells (a pandas Series, named after the ``obs`` column).
+
+    Returns:
+        Numpy array of the codes.
+
+    Raises:
+        ValueError: If ``x`` is not categorical, or has missing values.
+    """
+    if not isinstance(x.dtype, pd.CategoricalDtype):
+        raise ValueError(f"The batch column obs[{x.name!r}] is of dtype {x.dtype}, not categorical.")
+    codes = np.asarray(x.cat.codes, dtype=np.int32)
+    n_missing = int((codes < 0).sum())
+    if n_missing:
+        raise ValueError(
+            f"The batch column obs[{x.name!r}] has no value for {n_missing} of {len(codes)} cells that were read "
+            "together, but every cell needs a batch. Give those cells a batch (e.g. a category of their own), or leave "
+            "them out."
+        )
+    return codes
 
 
 def categories_to_product_codes(x: pd.Series | pd.DataFrame) -> np.ndarray:

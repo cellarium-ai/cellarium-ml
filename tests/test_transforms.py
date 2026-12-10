@@ -8,17 +8,24 @@ import torch
 
 from cellarium.ml import CellariumPipeline
 from cellarium.ml.transforms import (
+    STAGES,
+    BinomialResample,
+    CellariumTransform,
     CellFilter,
     CenterPerCell,
     Densify,
     DivideByScale,
+    Dropout,
+    Duplicate,
     Filter,
+    GaussianNoise,
     Log1p,
     NormalizeTotal,
     PFlogPF,
+    Stage,
     ZScore,
 )
-from cellarium.ml.utilities.data import to_torch_sparse_csr
+from cellarium.ml.utilities.data import to_torch_sparse_coo, to_torch_sparse_csr
 
 n, g, target_count = 100, 3, 10_000
 
@@ -249,6 +256,86 @@ def test_filter_sparse_column_mismatch_raises(x_ng_sparse: scipy.sparse.csr_matr
 
 
 # ---------------------------------------------------------------------------
+# Filter — sparse (torch COO) input path, used on the mps accelerator
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def x_ng_coo() -> torch.Tensor:
+    return to_torch_sparse_coo(scipy.sparse.csr_matrix(_SPARSE_DENSE))
+
+
+def test_filter_coo_ordering_true_reorders_columns(x_ng_coo: torch.Tensor):
+    """ordering=True on a COO input: output columns follow filter_list order, and stay COO."""
+    filter_list = ["gene_2", "gene_0"]
+    transform = Filter(filter_list, ordering=True)
+    result = transform(x_ng_coo, _SPARSE_VAR_NAMES)
+
+    assert result["x_ng"].layout == torch.sparse_coo
+    assert list(result["var_names_g"]) == filter_list
+
+    dense_out = result["x_ng"].to_dense().numpy()
+    np.testing.assert_array_equal(dense_out[:, 0], _SPARSE_DENSE[:, 2])
+    np.testing.assert_array_equal(dense_out[:, 1], _SPARSE_DENSE[:, 0])
+
+
+def test_filter_coo_ordering_false_preserves_input_order(x_ng_coo: torch.Tensor):
+    """ordering=False on a COO input: output columns follow input order, and stay COO."""
+    filter_list = ["gene_2", "gene_0"]
+    transform = Filter(filter_list, ordering=False)
+    result = transform(x_ng_coo, _SPARSE_VAR_NAMES)
+
+    assert result["x_ng"].layout == torch.sparse_coo
+    assert list(result["var_names_g"]) == ["gene_0", "gene_2"]
+
+    dense_out = result["x_ng"].to_dense().numpy()
+    np.testing.assert_array_equal(dense_out[:, 0], _SPARSE_DENSE[:, 0])
+    np.testing.assert_array_equal(dense_out[:, 1], _SPARSE_DENSE[:, 2])
+
+
+def test_filter_coo_allow_missing_fills_zeros(x_ng_coo: torch.Tensor):
+    """allow_missing=True on a COO input: absent genes produce zero-filled columns, dense output."""
+    filter_list = ["gene_1", "gene_X", "gene_0"]  # gene_X not in input
+    transform = Filter(filter_list, ordering=True, allow_missing=True)
+    result = transform(x_ng_coo, _SPARSE_VAR_NAMES)
+
+    assert not result["x_ng"].is_sparse
+    assert result["x_ng"].shape == (5, 3)
+    assert list(result["var_names_g"]) == filter_list
+
+    out = result["x_ng"].numpy()
+    np.testing.assert_array_equal(out[:, 0], _SPARSE_DENSE[:, 1])  # gene_1
+    np.testing.assert_array_equal(out[:, 1], np.zeros(5))  # gene_X (missing)
+    np.testing.assert_array_equal(out[:, 2], _SPARSE_DENSE[:, 0])  # gene_0
+
+
+def test_filter_coo_column_mismatch_raises(x_ng_coo: torch.Tensor):
+    """x_ng columns != len(var_names_g) raises ValueError for COO input too."""
+    bad_var_names = np.array(["gene_0", "gene_1"])  # 2 names but x_ng has 3 columns
+    transform = Filter(["gene_0"], ordering=True)
+    with pytest.raises(ValueError, match="must match"):
+        transform(x_ng_coo, bad_var_names)
+
+
+def test_filter_coo_then_densify_on_mps():
+    """Filter on a COO input, followed by Densify, reproduces the mps accelerator pipeline."""
+    if not torch.backends.mps.is_available():
+        pytest.skip("mps not available")
+
+    x_ng_coo = to_torch_sparse_coo(scipy.sparse.csr_matrix(_SPARSE_DENSE))
+    filter_list = ["gene_2", "gene_0"]
+    filtered = Filter(filter_list, ordering=True)(x_ng_coo, _SPARSE_VAR_NAMES)["x_ng"]
+
+    x_mps = filtered.to(torch.device("mps"))
+    densified = Densify()(x_mps)["x_ng"]
+
+    assert densified.device.type == "mps"
+    assert not densified.is_sparse
+    np.testing.assert_array_equal(densified.cpu().numpy()[:, 0], _SPARSE_DENSE[:, 2])
+    np.testing.assert_array_equal(densified.cpu().numpy()[:, 1], _SPARSE_DENSE[:, 0])
+
+
+# ---------------------------------------------------------------------------
 # ZScore flexible gene-subset tests
 # ---------------------------------------------------------------------------
 
@@ -317,6 +404,118 @@ def test_zscore_clamps_to_max_value():
 
 
 # ---------------------------------------------------------------------------
+# NormalizeTotal sparse tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def x_counts_sparse() -> scipy.sparse.csr_matrix:
+    """Sparse counts with an all-zero row, rows of very different totals, and integer dtype."""
+    rng = np.random.default_rng(7)
+    dense = rng.poisson(rng.uniform(0, 8, size=(1, 12)) * rng.uniform(0.1, 5, size=(9, 1)))
+    dense[3] = 0
+    return scipy.sparse.csr_matrix(dense)
+
+
+_SPARSE_LAYOUTS = {
+    "scipy": lambda x: x,
+    "csr": to_torch_sparse_csr,
+    "coo": to_torch_sparse_coo,
+}
+
+
+@pytest.mark.parametrize("layout", _SPARSE_LAYOUTS)
+@pytest.mark.parametrize("target_count, eps", [(10_000, 1e-6), (500, 0.5)])
+def test_normalize_total_sparse_matches_dense(x_counts_sparse, layout, target_count, eps):
+    x_dense = torch.from_numpy(x_counts_sparse.toarray()).float()
+    expected = NormalizeTotal(target_count=target_count, eps=eps)(x_dense)["x_ng"]
+
+    out = NormalizeTotal(target_count=target_count, eps=eps)(_SPARSE_LAYOUTS[layout](x_counts_sparse))["x_ng"]
+
+    expected_layout = torch.sparse_coo if layout == "coo" else torch.sparse_csr
+    assert out.layout == expected_layout
+    assert out.dtype == torch.float32
+    torch.testing.assert_close(out.to_dense(), expected)
+
+
+@pytest.mark.parametrize("layout", ["csr", "coo"])
+def test_normalize_total_sparse_does_not_modify_input(x_counts_sparse, layout):
+    x = _SPARSE_LAYOUTS[layout](x_counts_sparse)
+    before = x.to_dense().clone()
+
+    NormalizeTotal()(x)
+
+    torch.testing.assert_close(x.to_dense(), before)
+
+
+@pytest.mark.parametrize("layout", ["scipy", "csr", "coo"])
+def test_normalize_total_sparse_total_mrna_umis_n_override(x_counts_sparse, layout):
+    x_dense = torch.from_numpy(x_counts_sparse.toarray()).float()
+    total_mrna_umis_n = torch.arange(1, x_dense.shape[0] + 1).float() * 100
+    expected = NormalizeTotal()(x_dense, total_mrna_umis_n=total_mrna_umis_n)["x_ng"]
+
+    out = NormalizeTotal()(_SPARSE_LAYOUTS[layout](x_counts_sparse), total_mrna_umis_n=total_mrna_umis_n)["x_ng"]
+
+    torch.testing.assert_close(out.to_dense(), expected)
+
+
+@pytest.mark.parametrize("layout", ["csr", "coo"])
+@pytest.mark.parametrize("given_total", [False, True])
+def test_normalize_total_torch_sparse_path_matches_dense(x_counts_sparse, layout, given_total):
+    """The path that sparse tensors on an accelerator take (here run on the cpu): normalizes the stored values."""
+    x_dense = torch.from_numpy(x_counts_sparse.toarray()).float()
+    total_mrna_umis_n = torch.arange(1, x_dense.shape[0] + 1).float() * 100 if given_total else None
+    normalize_total = NormalizeTotal(target_count=500, eps=0.5)
+    expected = normalize_total(x_dense, total_mrna_umis_n=total_mrna_umis_n)["x_ng"]
+
+    x = _SPARSE_LAYOUTS[layout](x_counts_sparse)
+    out = normalize_total._forward_torch_sparse(x, total_mrna_umis_n)["x_ng"]
+
+    assert out.layout == x.layout
+    torch.testing.assert_close(out.to_dense(), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs cuda")
+@pytest.mark.parametrize("layout", ["csr", "coo"])
+def test_normalize_total_and_log1p_on_sparse_cuda_tensors(x_counts_sparse, layout):
+    x_dense = torch.from_numpy(x_counts_sparse.toarray()).float()
+    expected = torch.log1p(NormalizeTotal()(x_dense)["x_ng"])
+
+    pipeline = CellariumPipeline([NormalizeTotal(), Log1p()])
+    out = pipeline({"x_ng": _SPARSE_LAYOUTS[layout](x_counts_sparse).cuda()})["x_ng"]
+
+    assert out.is_cuda and out.layout == (torch.sparse_csr if layout == "csr" else torch.sparse_coo)
+    torch.testing.assert_close(out.to_dense().cpu(), expected)
+
+
+@pytest.mark.parametrize("layout", _SPARSE_LAYOUTS)
+def test_log1p_sparse_matches_dense_and_stays_sparse(x_counts_sparse, layout):
+    x = _SPARSE_LAYOUTS[layout](x_counts_sparse)
+    before = x.toarray() if layout == "scipy" else x.to_dense().clone()
+
+    out = Log1p()(x)["x_ng"]
+
+    assert out.layout == (torch.sparse_coo if layout == "coo" else torch.sparse_csr)
+    torch.testing.assert_close(out.to_dense(), torch.log1p(torch.from_numpy(x_counts_sparse.toarray()).float()))
+    np.testing.assert_array_equal(x.toarray() if layout == "scipy" else x.to_dense(), before)  # input not modified
+
+
+def test_normalize_total_sparse_then_filter_then_log1p_matches_scanpy_order(x_counts_sparse):
+    """Normalizing in front of the Filter uses the totals over all genes."""
+    var_names_g = np.array([f"gene_{i}" for i in range(x_counts_sparse.shape[1])])
+    keep = ["gene_5", "gene_1", "gene_9"]
+    x_dense = torch.from_numpy(x_counts_sparse.toarray()).float()
+    normalized = NormalizeTotal()(x_dense)["x_ng"]
+    expected = torch.log1p(normalized[:, [5, 1, 9]])
+
+    pipeline = CellariumPipeline([NormalizeTotal(), Filter(keep, ordering=True), Densify(), Log1p()])
+    out = pipeline({"x_ng": to_torch_sparse_csr(x_counts_sparse), "var_names_g": var_names_g})
+
+    torch.testing.assert_close(out["x_ng"], expected)
+    assert out["var_names_g"].tolist() == keep
+
+
+# ---------------------------------------------------------------------------
 # Densify tests
 # ---------------------------------------------------------------------------
 
@@ -334,6 +533,16 @@ def test_densify_sparse_csr_to_dense():
     dense = torch.tensor([[0.0, 2.0, 0.0], [1.0, 0.0, 3.0]], dtype=torch.float32)
     x_sparse = to_torch_sparse_csr(scipy.sparse.csr_matrix(dense.numpy()))
     assert x_sparse.is_sparse_csr
+    out = Densify()(x_sparse)["x_ng"]
+    assert not out.is_sparse
+    torch.testing.assert_close(out, dense)
+
+
+def test_densify_sparse_coo_to_dense():
+    """torch.sparse_coo_tensor (the mps-accelerator sparse layout) is densified correctly."""
+    dense = torch.tensor([[0.0, 2.0, 0.0], [1.0, 0.0, 3.0]], dtype=torch.float32)
+    x_sparse = to_torch_sparse_coo(scipy.sparse.csr_matrix(dense.numpy()))
+    assert x_sparse.layout == torch.sparse_coo
     out = Densify()(x_sparse)["x_ng"]
     assert not out.is_sparse
     torch.testing.assert_close(out, dense)
@@ -514,6 +723,19 @@ def test_cell_filter_all_n_indexed_tensors_filtered_consistently(cell_filter_bat
         assert val.shape[0] == n_kept, f"{key} has inconsistent first dimension after filtering"
 
 
+def test_cell_filter_filters_numpy_per_cell_arrays(cell_filter_batch):
+    # SOCAM passes cl_names_n as a numpy string array; it must be filtered with
+    # the same mask as x_ng or cross_entropy crashes on a batch-size mismatch.
+    batch = dict(cell_filter_batch)
+    cl_names_n = np.array([f"label_{i}" for i in range(_N)])
+    batch["cl_names_n"] = cl_names_n
+    result = CellFilter(min_count_per_cell=_THRESHOLD)(**batch)
+    n_kept = result["x_ng"].shape[0]
+    assert n_kept == 7
+    assert result["cl_names_n"].shape[0] == n_kept
+    assert result["cl_names_n"].tolist() == [f"label_{i}" for i in range(7)]
+
+
 def test_cell_filter_gene_indexed_array_not_in_return(cell_filter_batch):
     # var_names_g is a numpy array — must not appear in the returned dict
     result = CellFilter(min_count_per_cell=_THRESHOLD)(**cell_filter_batch)
@@ -571,17 +793,9 @@ def test_cell_filter_negative_threshold_raises():
         CellFilter(min_count_per_cell=-1)
 
 
-def test_cell_filter_predict_mode_is_noop():
-    # _predict_mode sentinel injected by CellariumPipeline.predict() must disable filtering
-    x_ng = torch.ones(5, 3)  # all rows below threshold of 100
-    batch_index_n = torch.zeros(5)
-    result = CellFilter(min_count_per_cell=100)(x_ng=x_ng, batch_index_n=batch_index_n, _predict_mode=True)
-    assert result == {}
-
-
-def test_cell_filter_predict_mode_via_pipeline():
-    # End-to-end: pipeline.predict() injects _predict_mode; CellFilter becomes a no-op
-    # so all 5 cells survive despite being below the threshold.
+def test_cell_filter_predict_stage_via_pipeline():
+    # End-to-end: CellFilter is not active in the predict stage, so all 5 cells survive
+    # despite being below the threshold.
     from cellarium.ml.models.model import CellariumModel, PredictMixin
 
     class _PassthroughModel(CellariumModel, PredictMixin):
@@ -608,6 +822,7 @@ def test_cell_filter_predict_mode_via_pipeline():
     x_ng_out = out["x_ng"]
     assert isinstance(x_ng_out, torch.Tensor)
     assert x_ng_out.shape[0] == 5
+    assert "_predict_mode" not in out
 
 
 # ---------------------------------------------------------------------------
@@ -647,8 +862,217 @@ def test_cell_filter_both_modes_raises():
         CellFilter(min_count_per_cell=10, min_nonzero_genes_per_cell=5)
 
 
-def test_cell_filter_nonzero_genes_predict_mode_noop():
+def test_cell_filter_nonzero_genes_predict_stage_noop():
     x_ng = torch.zeros(5, 4)  # all cells have 0 nonzero genes — would all be dropped
     batch_index_n = torch.zeros(5)
-    result = CellFilter(min_nonzero_genes_per_cell=1)(x_ng=x_ng, batch_index_n=batch_index_n, _predict_mode=True)
-    assert result == {}
+    pipeline = CellariumPipeline([CellFilter(min_nonzero_genes_per_cell=1)])
+    assert _x_ng(pipeline.transform({"x_ng": x_ng, "batch_index_n": batch_index_n}, "predict")).shape[0] == 5
+    assert _x_ng(pipeline.transform({"x_ng": x_ng, "batch_index_n": batch_index_n}, "validate")).shape[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# Stages: CellariumTransform defaults, overrides, and pipeline enforcement
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "transform, expected",
+    [
+        (Dropout(0.1, 0.2, 1.0), {"train"}),
+        (GaussianNoise(0.1, 0.2, 1.0), {"train"}),
+        (BinomialResample(0.5, 0.9, 1.0), {"train"}),
+        (Duplicate(), {"train", "validate", "test"}),
+        (CellFilter(min_count_per_cell=1), {"train", "validate", "test"}),
+    ],
+)
+def test_transform_default_stages(transform: CellariumTransform, expected: set[str]):
+    assert transform.stages == expected
+    for stage in STAGES:
+        assert transform.is_active(stage) == (stage in expected)
+
+
+def test_transform_stages_override_replaces_default():
+    transform = Dropout(0.1, 0.2, 1.0, stages=["validate", "predict"])
+    assert transform.stages == {"validate", "predict"}
+    assert not transform.is_active("train")
+    assert Duplicate(stages=["predict"]).stages == {"predict"}
+    assert CellFilter(min_count_per_cell=1, stages=[]).stages == frozenset()
+
+
+def test_transform_stages_unknown_stage_raises():
+    with pytest.raises(ValueError, match="Unknown stages"):
+        Dropout(0.1, 0.2, 1.0, stages=["training"])  # type: ignore[list-item]
+
+
+def test_transform_stages_string_raises():
+    with pytest.raises(TypeError, match="not a string"):
+        Duplicate(stages="train")  # type: ignore[arg-type]
+
+
+def test_transform_stages_missing_attribute_falls_back_to_default():
+    # instances that predate the per-instance override (e.g. unpickled ones) have no `_stages` in their __dict__
+    transform = Duplicate()
+    assert "_stages" not in transform.__dict__
+    assert transform.stages == Duplicate.default_stages
+
+
+def _x_ng(batch: dict) -> torch.Tensor:
+    x_ng = batch["x_ng"]
+    assert isinstance(x_ng, torch.Tensor)
+    return x_ng
+
+
+class _AddOne(torch.nn.Module):
+    """A plain nn.Module transform: active in every stage."""
+
+    def forward(self, x_ng: torch.Tensor) -> dict[str, torch.Tensor]:
+        return {"x_ng": x_ng + 1}
+
+
+@pytest.mark.parametrize("stage", STAGES)
+def test_pipeline_transform_skips_inactive_transforms(stage: Stage):
+    pipeline = CellariumPipeline([Duplicate(), _AddOne()])
+    x_ng = _x_ng(pipeline.transform({"x_ng": torch.zeros(3, 2)}, stage))
+    # Duplicate is active in all but predict; the plain nn.Module is active in every stage
+    assert x_ng.shape[0] == (3 if stage == "predict" else 6)
+    assert torch.all(x_ng == 1)
+
+
+def test_pipeline_forward_validate_test_use_their_stages():
+    from cellarium.ml.models.model import CellariumModel, PredictMixin, TestMixin, ValidateMixin
+
+    seen: dict[str, int] = {}
+
+    class _RecordingModel(CellariumModel, PredictMixin, ValidateMixin, TestMixin):
+        def reset_parameters(self):
+            pass
+
+        def forward(self, x_ng: torch.Tensor, **kwargs) -> dict:
+            seen["forward"] = x_ng.shape[0]
+            return {}
+
+        def predict(self, x_ng: torch.Tensor, **kwargs) -> dict:
+            seen["predict"] = x_ng.shape[0]
+            return {}
+
+        def validate(self, x_ng: torch.Tensor, **kwargs) -> None:  # type: ignore[override]
+            seen["validate"] = x_ng.shape[0]
+
+        def test(self, x_ng: torch.Tensor, **kwargs) -> None:  # type: ignore[override]
+            seen["test"] = x_ng.shape[0]
+
+    def run(method: str, **transform_kwargs):
+        # a transform active in exactly the given stages, with a plain tensor input of 3 rows
+        pipeline = CellariumPipeline([Duplicate(**transform_kwargs), _RecordingModel()])
+        getattr(pipeline, method)({"x_ng": torch.zeros(3, 2)})
+
+    # Duplicate's default: active in train/validate/test, skipped in predict
+    run("forward")
+    run("validate")
+    run("test")
+    run("predict")
+    assert seen == {"forward": 6, "validate": 6, "test": 6, "predict": 3}
+
+    # the override replaces the default
+    seen.clear()
+    run("forward", stages=["predict"])
+    run("validate", stages=["predict"])
+    run("test", stages=["predict"])
+    run("predict", stages=["predict"])
+    assert seen == {"forward": 3, "validate": 3, "test": 3, "predict": 6}
+
+
+# ---------------------------------------------------------------------------
+# Augmentations: Dropout and BinomialResample update total_mrna_umis_n
+# ---------------------------------------------------------------------------
+
+
+def _counts(n_cells: int = 50, n_genes: int = 20) -> torch.Tensor:
+    rng = torch.Generator()
+    rng.manual_seed(3)
+    return torch.poisson(torch.rand((n_cells, n_genes), generator=rng) * 20 + 1, generator=rng)
+
+
+def _augmentations(p_apply: float) -> list[CellariumTransform]:
+    return [Dropout(0.3, 0.5, p_apply), BinomialResample(0.3, 0.8, p_apply)]
+
+
+@pytest.mark.parametrize("make", [lambda p: Dropout(0.3, 0.5, p), lambda p: BinomialResample(0.3, 0.8, p)])
+def test_augmentation_total_mrna_umis_n_reduced_by_removed_counts(make):
+    x_ng = _counts()
+    # the total includes counts of genes that are not in x_ng
+    unseen_n = torch.full((x_ng.shape[0],), 7.0)
+    total_mrna_umis_n = x_ng.sum(dim=-1) + unseen_n
+
+    out = make(1.0)(x_ng=x_ng, total_mrna_umis_n=total_mrna_umis_n)
+
+    assert out["x_ng"].sum() < x_ng.sum()
+    torch.testing.assert_close(out["total_mrna_umis_n"], out["x_ng"].sum(dim=-1) + unseen_n)
+    assert out["total_mrna_umis_n"].dtype == total_mrna_umis_n.dtype
+
+
+@pytest.mark.parametrize("make", [lambda p: Dropout(0.3, 0.5, p), lambda p: BinomialResample(0.3, 0.8, p)])
+def test_augmentation_total_mrna_umis_n_unchanged_when_not_applied(make):
+    x_ng = _counts()
+    total_mrna_umis_n = x_ng.sum(dim=-1) + 7.0
+
+    out = make(0.0)(x_ng=x_ng, total_mrna_umis_n=total_mrna_umis_n)
+
+    torch.testing.assert_close(out["x_ng"], x_ng)
+    torch.testing.assert_close(out["total_mrna_umis_n"], total_mrna_umis_n)
+
+
+@pytest.mark.parametrize("make", [lambda p: Dropout(0.3, 0.5, p), lambda p: BinomialResample(0.3, 0.8, p)])
+def test_augmentation_total_mrna_umis_n_only_reduced_for_applied_cells(make):
+    x_ng = _counts(n_cells=500)
+    total_mrna_umis_n = x_ng.sum(dim=-1)
+
+    out = make(0.5)(x_ng=x_ng, total_mrna_umis_n=total_mrna_umis_n)
+
+    changed_n = (out["x_ng"] != x_ng).any(dim=-1)
+    assert 0 < changed_n.sum() < x_ng.shape[0]  # only some cells were augmented
+    torch.testing.assert_close(out["total_mrna_umis_n"], out["x_ng"].sum(dim=-1))
+    torch.testing.assert_close(out["total_mrna_umis_n"][~changed_n], total_mrna_umis_n[~changed_n])
+
+
+@pytest.mark.parametrize("make", [lambda p: Dropout(0.3, 0.5, p), lambda p: BinomialResample(0.3, 0.8, p)])
+def test_augmentation_without_total_mrna_umis_n_returns_only_x_ng(make):
+    out = make(1.0)(x_ng=_counts())
+    assert set(out) == {"x_ng"}
+
+
+@pytest.mark.parametrize("make", [lambda p: Dropout(0.3, 0.5, p), lambda p: BinomialResample(0.3, 0.8, p)])
+def test_augmentation_total_mrna_umis_n_keeps_integer_dtype(make):
+    x_ng = _counts()
+    total_mrna_umis_n = x_ng.sum(dim=-1).long()
+
+    out = make(1.0)(x_ng=x_ng, total_mrna_umis_n=total_mrna_umis_n)
+
+    assert out["total_mrna_umis_n"].dtype == torch.long
+    torch.testing.assert_close(out["total_mrna_umis_n"], out["x_ng"].sum(dim=-1).long())
+
+
+@pytest.mark.parametrize("make", [lambda p: Dropout(0.3, 0.5, p), lambda p: BinomialResample(0.3, 0.8, p)])
+def test_augmentation_pipeline_normalize_total_uses_updated_total(make):
+    x_ng = _counts()
+    batch = {"x_ng": x_ng, "total_mrna_umis_n": x_ng.sum(dim=-1)}
+
+    out = CellariumPipeline([make(1.0), NormalizeTotal(target_count=100)])(batch)
+
+    # every cell is renormalized to its own (resampled) depth
+    torch.testing.assert_close(out["x_ng"].sum(dim=-1), torch.full((x_ng.shape[0],), 100.0), atol=1e-2, rtol=1e-4)
+
+
+@pytest.mark.parametrize("transform", _augmentations(1.0) + [GaussianNoise(0.1, 0.2, 1.0)])
+@pytest.mark.parametrize("stage, active", [("train", True), ("validate", False), ("test", False), ("predict", False)])
+def test_augmentations_are_train_only_in_pipeline(transform: CellariumTransform, stage: Stage, active: bool):
+    x_ng = _counts()
+    out = _x_ng(CellariumPipeline([transform]).transform({"x_ng": x_ng.clone()}, stage))
+    assert torch.equal(out, x_ng) == (not active)
+
+
+def test_augmentation_stages_override_enables_validation():
+    x_ng = _counts()
+    pipeline = CellariumPipeline([BinomialResample(0.3, 0.8, 1.0, stages=["train", "validate"])])
+    assert not torch.equal(_x_ng(pipeline.transform({"x_ng": x_ng.clone()}, "validate")), x_ng)
+    assert torch.equal(_x_ng(pipeline.transform({"x_ng": x_ng.clone()}, "test")), x_ng)

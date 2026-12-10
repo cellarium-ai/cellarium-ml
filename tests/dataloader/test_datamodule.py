@@ -1,16 +1,22 @@
 # Copyright Contributors to the Cellarium project.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import lightning.pytorch as pl
+import numpy as np
 import pytest
+import torch
 
 from cellarium.ml import CellariumAnnDataDataModule, CellariumModule
+from cellarium.ml.core import datamodule as datamodule_module
 from cellarium.ml.data import DistributedAnnDataCollection
 from cellarium.ml.transforms import Filter, Log1p, NormalizeTotal
 from cellarium.ml.utilities.core import train_val_split
-from cellarium.ml.utilities.data import AnnDataField, densify
+from cellarium.ml.utilities.data import AnnDataField, collate_fn, densify
 from tests.common import USE_CUDA, BoringModel, CrashingModel
 
 
@@ -238,6 +244,7 @@ def test_datamodule(tmp_path: Path, batch_size: int | None, accelerator: str) ->
     trainer.fit(module, datamodule)
 
     ckpt_path = str(tmp_path / "lightning_logs/version_0/checkpoints/epoch=0-step=1.ckpt")
+    assert isinstance(datamodule.dadc, DistributedAnnDataCollection)
     adata = datamodule.dadc.adatas[0].adata
     kwargs = {"dadc": adata}
     if batch_size is not None:
@@ -273,3 +280,97 @@ def test_train_val_split(
     n_train_actual, n_val_actual = train_val_split(n_samples, train_size, val_size)
     assert n_train_actual == n_train_expected
     assert n_val_actual == n_val_expected
+
+
+def test_a_shared_value_is_sent_again_only_when_it_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(datamodule_module, "get_worker_info", lambda: SimpleNamespace(id=3))  # as in worker 3
+    gene_names = iter([np.array(["a", "b"]), np.array(["a", "b"]), np.array(["a", "c"]), np.array(["a", "c"])])
+    send = datamodule_module._SendSharedValuesOnce(lambda i: {"var_names_g": next(gene_names), "x_n": i})
+    sent = [send(i) for i in range(4)]
+    kinds = [type(batch["var_names_g"]) for batch in sent]
+    assert kinds == [datamodule_module._SentValue, datamodule_module._SameValue] * 2
+
+    received: dict = {}
+    batches = [datamodule_module._put_back_shared_values(batch, received) for batch in sent]
+    assert [list(batch["var_names_g"]) for batch in batches] == [["a", "b"]] * 2 + [["a", "c"]] * 2
+    assert [batch["x_n"] for batch in batches] == [0, 1, 2, 3]
+    with pytest.raises(RuntimeError, match="did not send"):
+        datamodule_module._put_back_shared_values(sent[1], {})  # a reference to a value never received
+
+
+def test_a_dataloader_with_workers_shares_tensors_by_file_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    strategies: list[str] = []
+    monkeypatch.setattr(torch.multiprocessing, "set_sharing_strategy", strategies.append)
+    dataset = torch.utils.data.TensorDataset(torch.zeros(1))
+    datamodule_module.make_dataloader(dataset, collate_fn=collate_fn)
+    assert strategies == []  # no workers: nothing is shared
+    datamodule_module.make_dataloader(dataset, collate_fn=collate_fn, num_workers=1)
+    assert strategies == ["file_system"]
+
+
+# Run in a new process, which has never received a tensor from a worker: a process that has keeps the connection to
+# that worker's torch_shm_manager, and the workers that it starts later inherit it and use that manager (whose own
+# worker may be gone) rather than start their own. And the abort that this checks for must not take pytest with it.
+_INTERRUPT_EVERY_PROCESS = """
+import os
+import signal
+import time
+
+import numpy as np
+
+from cellarium.ml.core.datamodule import make_dataloader
+from cellarium.ml.utilities.data import collate_fn
+
+
+def children(pid):
+    found = []
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                with open(f"/proc/{entry}/stat") as stat:
+                    fields = stat.read().rsplit(")", 1)[1].split()  # after the name, which may have spaces
+            except OSError:  # the process is gone
+                continue
+            if int(fields[1]) == pid:
+                found.append(int(entry))
+    return found
+
+
+def descendants(pid):
+    kids = children(pid)
+    return kids + [grandchild for kid in kids for grandchild in descendants(kid)]
+
+
+def name(pid):
+    with open(f"/proc/{pid}/comm") as comm:
+        return comm.read().strip()
+
+
+loader = make_dataloader([{"x_ng": np.zeros((1, 1000), dtype=np.float32)}] * 8, collate_fn=collate_fn, num_workers=2)
+iterator = iter(loader)
+batch = next(iterator)  # in a shared-memory file of a worker's torch_shm_manager
+processes = descendants(os.getpid())
+assert any(name(pid).startswith("torch_shm_manag") for pid in processes), [name(pid) for pid in processes]
+for pid in processes:  # as Jupyter in VS Code interrupts a kernel
+    try:
+        os.kill(pid, signal.SIGINT)
+    except ProcessLookupError:
+        pass
+time.sleep(1)  # for a process that SIGINT kills to be gone
+# if the managers are gone, freeing a batch or receiving one fails (torch aborts the process, or raises), and if the
+# workers are gone, the iteration fails
+del batch
+for batch in iterator:
+    pass
+"""
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="finds the processes of the dataloader in /proc")
+def test_an_interrupt_of_the_dataloader_processes_does_not_abort_the_main_process() -> None:
+    # Jupyter in VS Code interrupts a kernel by sending SIGINT to each of its descendants: a torch_shm_manager that
+    # died of it would make torch fail as the process next frees or receives a tensor whose file it managed (often by
+    # aborting the process: a crash of the kernel), and a worker that died of it would end the iteration
+    result = subprocess.run(
+        [sys.executable, "-c", _INTERRUPT_EVERY_PROCESS], capture_output=True, text=True, timeout=300
+    )
+    assert result.returncode == 0, f"exit code {result.returncode}:\n{result.stderr[-3000:]}"

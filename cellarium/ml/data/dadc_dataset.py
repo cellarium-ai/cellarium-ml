@@ -3,17 +3,17 @@
 
 import math
 import random
-from itertools import islice
+from collections import Counter
+from collections.abc import Iterable, Iterator
 from typing import Any, Literal
 
 import numpy as np
 import torch
 from anndata import AnnData
-from boltons.iterutils import chunked_iter
 from torch.utils._pytree import tree_map
 from torch.utils.data import IterableDataset
 
-from cellarium.ml.data.distributed_anndata import DistributedAnnDataCollection
+from cellarium.ml.data.distributed_collection import DistributedCollection
 from cellarium.ml.utilities.data import AnnDataField
 from cellarium.ml.utilities.distributed import get_rank_and_num_replicas, get_worker_info
 
@@ -61,7 +61,8 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
 
     Args:
         dadc:
-            DistributedAnnDataCollection or AnnData from which to load the data.
+            :class:`~cellarium.ml.data.DistributedCollection` (for example a
+            :class:`~cellarium.ml.data.DistributedAnnDataCollection`) or :class:`AnnData` from which to load the data.
         batch_keys:
             Dictionary that specifies which attributes and keys of the :attr:`dadc` to return
             in the batch data and how to convert them. Keys must correspond to
@@ -98,11 +99,20 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
             workers are not seeded with the same seed as the previous run.
         test_mode:
             If ``True``, then tracking of cache and worker informations will be enabled.
+        prefetch_lookahead:
+            For collections that can prefetch (``dadc.supports_prefetch``), the number of upcoming shards, beyond those
+            of the current batch, that the dataset announces to ``dadc.prefetch`` while it iterates. It has no effect on
+            the order of the data or on collections that cannot prefetch.
+        drop_padding_indices:
+            If ``True`` (and :attr:`drop_last_indices` is ``False``), the extra indices that would make the data evenly
+            divisible across the replicas are left out, so that every cell is read exactly once in an epoch (some
+            replicas then read one cell fewer than others, and a batch that would only have extra indices is not
+            yielded). For passes that compute something of every cell, such as per-cell metrics.
     """
 
     def __init__(
         self,
-        dadc: DistributedAnnDataCollection | AnnData,
+        dadc: DistributedCollection | AnnData,
         batch_keys: dict[str, dict[str, AnnDataField] | AnnDataField],
         batch_size: int = 1,
         iteration_strategy: Literal["same_order", "cache_efficient"] = "cache_efficient",
@@ -114,6 +124,8 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
         end_idx: int | None = None,
         worker_seed: int | None = None,
         test_mode: bool = False,
+        prefetch_lookahead: int = 2,
+        drop_padding_indices: bool = False,
     ) -> None:
         self.dadc = dadc
         if isinstance(dadc, AnnData):
@@ -132,26 +144,31 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
         self.epoch = 0
         self.resume_step: int | None = None
         self.test_mode = test_mode
+        self.prefetch_lookahead = prefetch_lookahead
+        self.drop_padding_indices = drop_padding_indices
 
     def __len__(self) -> int:
         """
         Returns the number of batches per replica.
         """
         _, num_replicas = get_rank_and_num_replicas()
+        return self._batches_per_replica(num_replicas)
 
+    def _per_replica(self, num_replicas: int) -> int:
+        """The number of cells of each of ``num_replicas`` replicas."""
         n_obs = self.end_idx - self.start_idx
         if self.drop_last_indices and n_obs % num_replicas != 0:
             # Split to nearest available length that is evenly divisible.
             # This is to ensure each rank receives the same amount of data.
-            per_replica = n_obs // num_replicas
-        else:
-            per_replica = math.ceil(n_obs / num_replicas)
+            return n_obs // num_replicas
+        return math.ceil(n_obs / num_replicas)
 
+    def _batches_per_replica(self, num_replicas: int) -> int:
+        """The number of batches of each of ``num_replicas`` replicas."""
+        per_replica = self._per_replica(num_replicas)
         if self.drop_incomplete_batch:
-            batches_per_replica = per_replica // self.batch_size
-        else:
-            batches_per_replica = math.ceil(per_replica / float(self.batch_size))
-        return batches_per_replica
+            return per_replica // self.batch_size
+        return math.ceil(per_replica / float(self.batch_size))
 
     def set_epoch(self, epoch: int) -> None:
         r"""
@@ -185,7 +202,7 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
             data["num_replicas"] = np.array([num_replicas])
             data["worker_id"] = np.array([worker_id])
             data["num_workers"] = np.array([num_workers])
-            data["miss_count"] = np.array([self.dadc.cache.miss_count])
+            data["miss_count"] = np.array([getattr(self.dadc, "cache_miss_count", 0)])
             data["epoch"] = np.array([self.epoch])
 
         return data
@@ -433,22 +450,13 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
         3. If the :attr:`resume_step` is not ``None``, then the worker will skip the batches that have already
            been processed. The workers are shifted based on the global step.
         """
-        if self.test_mode and isinstance(self.dadc, DistributedAnnDataCollection):
+        if self.test_mode and isinstance(self.dadc, DistributedCollection):
             # clear lru cache
-            self.dadc.cache.clear()
+            self.dadc.reset_cache()
 
         # replicas
         rank, num_replicas = get_rank_and_num_replicas()
-
-        n_obs = self.end_idx - self.start_idx
-        if self.drop_last_indices and n_obs % num_replicas != 0:
-            # Split to nearest available length that is evenly divisible.
-            # This is to ensure each rank receives the same amount of data.
-            per_replica = n_obs // num_replicas
-        else:
-            per_replica = math.ceil(n_obs / num_replicas)
-        total_size = per_replica * num_replicas
-        batches_per_replica = len(self)
+        batches_per_replica = self._batches_per_replica(num_replicas)
 
         # workers
         worker_id, num_workers = get_worker_info()
@@ -477,82 +485,135 @@ class IterableDistributedAnnDataCollectionDataset(IterableDataset):
             np.random.seed(current_worker_seed)
             torch.manual_seed(current_worker_seed)
 
-        # indices
+        yield from self._read_batches(
+            self._batch_indices(rank, num_replicas, worker_id, num_workers, num_batches_that_stepped)
+        )
+
+        # Sets epoch and resume_step for persistent workers
+        self.set_epoch(self.epoch + 1)
+        self.set_resume_step(None)
+
+    def _batch_indices(
+        self,
+        rank: int,
+        num_replicas: int,
+        worker_id: int,
+        num_workers: int,
+        num_batches_that_stepped: int = 0,
+    ) -> Iterator[list[int]]:
+        """
+        The cell indices of each batch that the worker ``worker_id`` of the replica ``rank`` reads in this epoch, in
+        order, leaving out the first ``num_batches_that_stepped`` batches of the replica (see :meth:`__iter__`).
+
+        The cells of the epoch are the cells ``[start_idx, end_idx)`` in order (or, with :attr:`shuffle`, the shards in
+        a random order and the cells of each shard in a random order), made evenly divisible among the replicas by
+        starting over from the first cell (or, with :attr:`drop_last_indices`, by leaving out the last cells): the
+        epoch's place ``i`` is the cell at place ``i % n_obs`` of the order. Each worker of each replica computes the
+        order for itself, so it is not a list of Python ints (about 36 bytes a cell, which for ~100M cells is ~4 GB in
+        every worker at once): the shuffled order is an int64 array (8 bytes a cell), the order without shuffling is
+        not stored at all, and only the worker's own cells are made into lists.
+        """
+        n_obs = self.end_idx - self.start_idx
+        per_replica = self._per_replica(num_replicas)
+
+        order_n: np.ndarray | None = None  # None: the cells in order
         if self.shuffle:
             rng = torch.Generator()
             rng.manual_seed(self.shuffle_seed + self.epoch)
             limits = [idx for idx in self.dadc.limits if idx > self.start_idx and idx < self.end_idx]
             iter_limits = list(zip([self.start_idx] + limits, limits + [self.end_idx]))
+            order = torch.empty(n_obs, dtype=torch.int64)
+            offset = 0
             # shuffle shards
-            limit_indices = torch.randperm(len(iter_limits), generator=rng).tolist()
-            indices = []
-            for limit_idx in limit_indices:
+            for limit_idx in torch.randperm(len(iter_limits), generator=rng).tolist():
                 lower, upper = iter_limits[limit_idx]
                 # shuffle cells within shards
-                indices.extend((torch.randperm(upper - lower, generator=rng) + lower).tolist())
-        else:
-            indices = list(range(self.start_idx, self.end_idx))
+                order[offset : offset + upper - lower] = torch.randperm(upper - lower, generator=rng) + lower
+                offset += upper - lower
+            order_n = order.numpy()
 
-        if not self.drop_last_indices:
-            # add extra samples to make it evenly divisible
-            padding_size = total_size - len(indices)
-            if padding_size <= len(indices):
-                indices += indices[:padding_size]
-            else:
-                indices += (indices * math.ceil(padding_size / len(indices)))[:padding_size]
-        else:
-            # remove tail of data to make it evenly divisible.
-            indices = indices[:total_size]
+        def cells(start: int, stop: int, step: int = 1) -> list[int]:
+            """The cells at the places ``start:stop:step`` of the epoch."""
+            places_n = np.arange(start, stop, step, dtype=np.int64)
+            if getattr(self, "drop_padding_indices", False):
+                # the places past the last cell would start over from the first cell: leave them out
+                places_n = places_n[places_n < n_obs]
+            places_n %= n_obs
+            return (places_n + self.start_idx if order_n is None else order_n[places_n]).tolist()
 
         if self.iteration_strategy == "same_order":
-            # replica indices
-            indices = indices[rank:total_size:num_replicas]
-            if len(indices) != per_replica:
-                raise ValueError(
-                    f"The number of indices must be equal to the per_replica size. "
-                    f"Got {len(indices)} != {per_replica} at rank {rank}."
-                )
-
-            # in python 3.12 `chunked_iter` can be replaced with `itertools.batched`
-            for worker_batch_idx, batch_indices in enumerate(
-                islice(chunked_iter(indices, self.batch_size), worker_id, None, num_workers)
-            ):
-                if self.drop_incomplete_batch and len(batch_indices) < self.batch_size:
+            # the replica's place p is the epoch's place rank + p * num_replicas; its batches are batch_size places at
+            # a time, and the worker reads every num_workers-th of them
+            n_batches = math.ceil(per_replica / self.batch_size)
+            for batch_idx in range(worker_id, n_batches, num_workers):
+                first = batch_idx * self.batch_size
+                last = min(first + self.batch_size, per_replica)
+                if self.drop_incomplete_batch and last - first < self.batch_size:
                     continue
-                current_batch_idx = worker_batch_idx * num_workers + worker_id
-                if current_batch_idx < num_batches_that_stepped:
+                if batch_idx < num_batches_that_stepped:
                     continue
-                yield self[batch_indices]
+                batch = cells(rank + first * num_replicas, rank + last * num_replicas, num_replicas)
+                if batch:
+                    yield batch
 
         elif self.iteration_strategy == "cache_efficient":
-            # replica indices
-            indices = indices[rank * per_replica : (rank + 1) * per_replica]
-            if len(indices) != per_replica:
-                raise ValueError(
-                    f"The number of indices must be equal to the per_replica size. "
-                    f"Got {len(indices)} != {per_replica} at rank {rank}."
-                )
-
-            # worker indices
-            batches_per_worker = math.ceil(batches_per_replica / float(num_workers))
+            # the replica's place p is the epoch's place rank * per_replica + p; the worker reads a contiguous run of
+            # the replica's places
+            batches_per_worker = math.ceil(self._batches_per_replica(num_replicas) / float(num_workers))
             per_worker = batches_per_worker * self.batch_size
-
             iter_start = worker_id * per_worker
             iter_end = min(iter_start + per_worker, per_replica)
-            indices = indices[iter_start:iter_end]
-
-            # in python 3.12 `chunked_iter` can be replaced with `itertools.batched`
-            for worker_batch_idx, batch_indices in enumerate(chunked_iter(indices, self.batch_size)):
-                if self.drop_incomplete_batch and len(batch_indices) < self.batch_size:
+            replica_start = rank * per_replica
+            for worker_batch_idx, first in enumerate(range(iter_start, iter_end, self.batch_size)):
+                last = min(first + self.batch_size, iter_end)
+                if self.drop_incomplete_batch and last - first < self.batch_size:
                     continue
                 current_batch_idx = worker_batch_idx * num_workers + worker_id
                 if current_batch_idx < num_batches_that_stepped:
                     continue
-                yield self[batch_indices]
+                batch = cells(replica_start + first, replica_start + last)
+                if batch:
+                    yield batch
 
-        # Sets epoch and resume_step for persistent workers
-        self.set_epoch(self.epoch + 1)
-        self.set_resume_step(None)
+    def _read_batches(self, batches: Iterable[list[int]]) -> Iterator[dict[str, dict[str, np.ndarray] | np.ndarray]]:
+        """
+        Read the batches (lists of cell indices) in order. If the collection can prefetch, announce the shards of
+        upcoming batches to ``dadc.prefetch`` ahead of time: whenever fewer than ``prefetch_lookahead`` shards
+        (other than those of the current batch) are announced, the next batch is announced. Each batch is
+        announced once.
+        """
+        if not getattr(self.dadc, "supports_prefetch", False) or self.prefetch_lookahead < 1:
+            for batch_indices in batches:
+                yield self[batch_indices]
+            return
+
+        batch_list = list(batches)
+        limits = np.asarray(self.dadc.limits)
+        touched: dict[int, set[int]] = {}
+
+        def shards_of(k: int) -> set[int]:
+            if k not in touched:
+                touched[k] = set(np.unique(np.searchsorted(limits, np.asarray(batch_list[k]), side="right")).tolist())
+            return touched[k]
+
+        window: Counter[int] = Counter()  # shard -> number of announced batches after the current one that touch it
+        announced = -1  # index of the last announced batch
+        for k, batch_indices in enumerate(batch_list):
+            if announced >= k:  # this batch was announced earlier: it leaves the look-ahead window
+                for shard in shards_of(k):
+                    window[shard] -= 1
+                    if window[shard] == 0:
+                        del window[shard]
+            else:
+                announced = k
+            current = shards_of(k)
+            while announced + 1 < len(batch_list) and len(set(window) - current) < self.prefetch_lookahead:
+                announced += 1
+                for shard in shards_of(announced):
+                    window[shard] += 1
+                self.dadc.prefetch(np.asarray(batch_list[announced]))
+            touched.pop(k, None)
+            yield self[batch_indices]
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         r"""

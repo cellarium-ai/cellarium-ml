@@ -10,6 +10,20 @@ from cellarium.ml.utilities.distributed import GatherLayer, get_rank_and_num_rep
 USE_CUDA = torch.cuda.is_available()
 
 
+def moto_s3_client(endpoint: str):
+    """A boto3 S3 client for the moto server at ``endpoint`` (the fixture ``moto_s3_endpoint``), with credentials of
+    its own, to set up buckets."""
+    import boto3
+
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        region_name="us-east-1",
+        aws_access_key_id="testing",
+        aws_secret_access_key="testing",
+    )
+
+
 class BoringDataset(torch.utils.data.Dataset):
     """A simple dataset for testing purposes."""
 
@@ -17,11 +31,13 @@ class BoringDataset(torch.utils.data.Dataset):
         self,
         data: np.ndarray,
         var_names: np.ndarray | None = None,
+        obs_names: np.ndarray | None = None,
         y: np.ndarray | None = None,
         y_categories: np.ndarray | None = None,
     ) -> None:
         self.data = data
         self.var_names = var_names
+        self.obs_names = obs_names
         self.y = y
         self.y_categories = y_categories
 
@@ -32,6 +48,8 @@ class BoringDataset(torch.utils.data.Dataset):
         data = {"x_ng": self.data[idx, None]}
         if self.var_names is not None:
             data["var_names_g"] = self.var_names
+        if self.obs_names is not None:
+            data["obs_names_n"] = self.obs_names[idx, None]
         if self.y is not None:
             data["y_n"] = self.y[idx, None]
         if self.y_categories is not None:
