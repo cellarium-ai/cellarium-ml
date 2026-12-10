@@ -18,9 +18,9 @@ from cellarium.ml.api import CellariumData, _data_transforms
 from cellarium.ml.api._data_transforms import (
     NORMALIZED,
     NORMALIZED_LOG1P,
+    QC_PER_FEATURE,
     RAW_COUNTS,
     OnePassRecipe,
-    QCRecipe,
     SeuratV3Recipe,
     fit_or_reuse,
 )
@@ -53,7 +53,7 @@ def test_highly_variable_genes_seurat_sets_hvg_and_returns_df(cdata):
 
 
 # the statistics of the api functions, which the first pass over the data computes
-DEFAULT_STATISTICS = {"onepass_raw", "onepass_norm1e4", "onepass_norm1e4_log1p", "qc_metrics"}
+DEFAULT_STATISTICS = {"onepass_raw", "onepass_norm1e4", "onepass_norm1e4_log1p", "qc_metrics_var"}
 
 
 @pytest.mark.parametrize("flavor", ["seurat_v3", "kotliar"])
@@ -240,8 +240,7 @@ def test_highly_variable_genes_seurat_v3_reused_for_other_n_top_genes_but_exact_
     df_10 = highly_variable_genes(cdata, n_top_genes=10, flavor="seurat_v3", accelerator="cpu")
     df_5 = highly_variable_genes(cdata, n_top_genes=5, flavor="seurat_v3", accelerator="cpu")
     # the statistics of the raw counts (with the other default statistics), then the second epoch of seurat_v3
-    # (the synthetic genes are not human or mouse genes: the QC metrics have no sets of genes)
-    assert fits == [[RAW_COUNTS, NORMALIZED, NORMALIZED_LOG1P, QCRecipe()], [SeuratV3Recipe()]]
+    assert fits == [[RAW_COUNTS, NORMALIZED, NORMALIZED_LOG1P, QC_PER_FEATURE], [SeuratV3Recipe()]]
     assert df_10["highly_variable"].sum() == 10
     assert df_5["highly_variable"].sum() == 5
 

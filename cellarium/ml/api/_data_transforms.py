@@ -17,7 +17,7 @@ Nor is the precision of the accumulators: statistics fit in float32 (on MPS) ser
 
 Reading the data is what takes the time, so a pass that fits one :class:`OnePassRecipe` also fits the default
 recipes that the api functions use (:func:`default_recipes`: the statistics of the raw counts, of the normalized
-counts and of their log1p, and the QC metrics of :class:`QCRecipe`), unless they are fit already, each over its own
+counts and of their log1p, and the per-feature QC metrics), unless they are fit already, each over its own
 preprocessing of the same sparse counts. Normalized counts that differ only in their target total are multiples of
 one another, so the statistics of one serve the others, rescaled (see :meth:`OnePassRecipe.value_scale`): the TPM
 statistics of cNMF are those of :data:`NORMALIZED`, for example.
@@ -275,7 +275,7 @@ class OnePassRecipe:
 
 
 # the statistics that the api functions use by default: a pass that fits a OnePassRecipe fits these too (those of
-# normalized counts restricted to the genes, see `for_genes`, and the QC metrics, see `default_recipes`)
+# normalized counts restricted to the genes, see `for_genes`, and the per-feature QC metrics, see `default_recipes`)
 RAW_COUNTS = OnePassRecipe(normalize_total=False)  # cnmf (and the HVG flavor "seurat_v3")
 NORMALIZED = OnePassRecipe()  # the HVG flavors "seurat" and "kotliar"
 NORMALIZED_LOG1P = OnePassRecipe(log1p=True)  # pca
@@ -404,13 +404,17 @@ class QCRecipe:
         return "qc_metrics" + ("_var" if self.var_only else "") + batches
 
 
+QC_PER_FEATURE = QCRecipe(var_only=True)  # the QC metrics that a pass that fits a OnePassRecipe fits too
+
+
 def default_recipes(cdata: CellariumData) -> tuple["OnePassRecipe | QCRecipe", ...]:
     """
     The statistics that a pass over the data fits if they are not fit yet: those of the raw counts (cnmf, the HVG
     flavor ``"seurat_v3"``), of the normalized counts (the HVG flavors ``"seurat"`` and ``"kotliar"``) and of their
-    log1p (pca), of the genes (see :func:`for_genes`), and the QC metrics.
+    log1p (pca), of the genes (see :func:`for_genes`), and the per-feature QC metrics. The per-cell QC metrics, which
+    cost several times more, are computed only by :func:`~cellarium.ml.api.preprocessing.calculate_qc_metrics`.
     """
-    return (RAW_COUNTS, for_genes(cdata, NORMALIZED), for_genes(cdata, NORMALIZED_LOG1P), QCRecipe.of(cdata))
+    return (RAW_COUNTS, for_genes(cdata, NORMALIZED), for_genes(cdata, NORMALIZED_LOG1P), QC_PER_FEATURE)
 
 
 @dataclass(frozen=True)

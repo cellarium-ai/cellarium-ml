@@ -10,10 +10,10 @@ from cellarium.ml.api._data_transforms import (
     DEFAULT_ONEPASS_RECIPES,
     NORMALIZED,
     NORMALIZED_LOG1P,
+    QC_PER_FEATURE,
     RAW_COUNTS,
     TPM,
     OnePassRecipe,
-    QCRecipe,
     SeuratV3Recipe,
     find_trained,
     fit_or_reuse,
@@ -199,9 +199,9 @@ def test_fit_or_reuse_fits_the_default_recipes_in_the_same_pass(cdata, fits):
     trained = fit_or_reuse(cdata, OnePassRecipe(target_count=500), accelerator="cpu")
 
     # one pass, for the recipe asked for and the defaults that it does not serve (NORMALIZED it serves, rescaled),
-    # and the QC metrics
-    assert fits == [[OnePassRecipe(target_count=500), RAW_COUNTS, NORMALIZED_LOG1P, QCRecipe()]]
-    assert set(cdata.trained_modules) == {"onepass_norm500", "onepass_raw", "onepass_norm1e4_log1p", "qc_metrics"}
+    # and the per-feature QC metrics
+    assert fits == [[OnePassRecipe(target_count=500), RAW_COUNTS, NORMALIZED_LOG1P, QC_PER_FEATURE]]
+    assert set(cdata.trained_modules) == {"onepass_norm500", "onepass_raw", "onepass_norm1e4_log1p", "qc_metrics_var"}
     assert cdata.trained_modules["onepass_norm500"] is trained
 
     # each is the module of its own recipe, with the statistics of its own preprocessing
@@ -269,7 +269,7 @@ def test_fit_or_reuse_refits_a_statistic_that_was_deleted(cdata, fits):
     fit_or_reuse(cdata, NORMALIZED, accelerator="cpu")
     del cdata.trained_modules[NORMALIZED.key()]
     fit_or_reuse(cdata, NORMALIZED, accelerator="cpu")
-    assert fits == [[NORMALIZED, RAW_COUNTS, NORMALIZED_LOG1P, QCRecipe()], [NORMALIZED]]
+    assert fits == [[NORMALIZED, RAW_COUNTS, NORMALIZED_LOG1P, QC_PER_FEATURE], [NORMALIZED]]
 
 
 def test_seurat_v3_reads_the_data_once_when_the_raw_statistics_are_fit(cdata, fits):

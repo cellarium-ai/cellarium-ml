@@ -37,17 +37,18 @@ def calculate_qc_metrics(
     number of cells in which the feature is detected), ``frac_cells_nonzero``, and with a ``batch_key``,
     ``n_batches_nonzero_by_<batch_key>`` (the number of batches in which the feature is detected).
 
-    The metrics are computed in the first pass over the data of any api function (for example
-    :func:`~cellarium.ml.api.preprocessing.highly_variable_genes` or :func:`~cellarium.ml.api.tools.pca`), which
-    computes all the statistics that the api functions use at once. This function makes the pass if none has been
-    made, or again if the feature types or :attr:`CellariumData.qc_feature_sets` have changed since, or for a
-    ``batch_key`` that they were not computed with; otherwise it reads nothing. The fitted module is stored as
+    The per-cell metrics are computed only by this function, in a pass over the data that also computes the
+    statistics that the other api functions use, if they are not computed yet. It makes the pass if the metrics are
+    not computed yet, or again if the feature types or :attr:`CellariumData.qc_feature_sets` have changed since, or for
+    a ``batch_key`` that they were not computed with; otherwise it reads nothing. The fitted module is stored as
     ``cdata.trained_modules["qc_metrics"]`` (or ``"qc_metrics_by_<batch_key>"``).
 
     With ``var_only``, only the per-feature metrics are computed, in a pass that fits nothing else, which is several
-    times faster (on the CPU in particular): no per-cell metric is put in ``cdata.obs_computed``. Metrics already
-    computed (of the ``batch_key``, if it is given) serve without reading the data; the module of a new pass is stored
-    as ``cdata.trained_modules["qc_metrics_var"]`` (or ``"qc_metrics_var_by_<batch_key>"``).
+    times faster (on the CPU in particular): no per-cell metric is put in ``cdata.obs_computed``. The first pass over
+    the data of any api function (for example :func:`~cellarium.ml.api.preprocessing.highly_variable_genes` or
+    :func:`~cellarium.ml.api.tools.pca`) computes these too, without a ``batch_key``. Metrics already computed (of the
+    ``batch_key``, if it is given) serve without reading the data; the module of a new pass is stored as
+    ``cdata.trained_modules["qc_metrics_var"]`` (or ``"qc_metrics_var_by_<batch_key>"``).
 
     Args:
         cdata: :class:`CellariumData` instance containing the data.
