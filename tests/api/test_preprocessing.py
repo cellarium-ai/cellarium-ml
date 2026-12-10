@@ -350,10 +350,10 @@ def test_pseudobulk_returns_expected_anndata_and_restores_datamodule_state(cdata
     assert "n_cells" in result.obs.columns
     assert result.obs["n_cells"].sum() == len(cdata.datamodule.dadc)
 
-    # the raw counts are summed, as sparse integers; their mean and variance are not computed
-    assert set(result.layers) == {"counts"}
+    # the raw counts are summed, as sparse integers, in X only; their variance is not computed
+    assert set(result.layers) == set()
     assert sp.isspmatrix_csr(result.X) and result.X.dtype == np.int32
-    assert (result.X != result.layers["counts"]).nnz == 0
+    assert result.uns["pseudobulk"] == {"X": "sum of the raw counts", "batch_key": ["cell_type"], "min_cells": 1}
 
     # side-effect-free: datamodule state restored to what it was before pseudobulk() ran
     assert set(datamodule.batch_keys.keys()) == original_batch_keys
@@ -388,9 +388,7 @@ def test_pseudobulk_matches_the_statistics_of_the_groups(cdata, zscore):
 
     for group in result.obs_names:
         in_group = (adata.obs["cell_type"] == group).to_numpy()
-        np.testing.assert_allclose(
-            result[group].layers["pseudobulk_mean"][0], x[in_group].mean(0), rtol=1e-4, atol=1e-5
-        )
+        np.testing.assert_allclose(result[group].X[0], x[in_group].mean(0), rtol=1e-4, atol=1e-5)
         # the sample standard deviation, as scanpy computes it
         np.testing.assert_allclose(
             result[group].layers["pseudobulk_std"][0], x[in_group].std(0, ddof=1), rtol=1e-4, atol=1e-5
@@ -402,13 +400,14 @@ def test_pseudobulk_reuses_its_statistics_and_zscores_without_another_pass(cdata
     pseudobulk(cdata, batch_key="cell_type", log1p=True, accelerator="cpu")
     pseudobulk(cdata, batch_key="cell_type", log1p=True, zscore=True, accelerator="cpu")
     assert len(fits) == 1
-    # the sums of the raw counts and of their log1p, by group, and the statistics of the log1p of all the cells
-    assert [recipe.key() for recipe in fits[0][:3]] == [
-        "onepass_raw_sums_grouped_by_cell_type",
+    # the sums of the log1p of the counts by group (not those of the raw counts), and the statistics of the log1p of
+    # all the cells
+    assert [recipe.key() for recipe in fits[0][:2]] == [
         "onepass_raw_log1p_sums_grouped_by_cell_type",
         "onepass_raw_log1p",
     ]
     assert "onepass_raw_log1p_sums_grouped_by_cell_type" in cdata.trained_modules
+    assert "onepass_raw_sums_grouped_by_cell_type" not in cdata.trained_modules
 
 
 _DONORS = ["d0", "d1", "d2", "d_empty"]  # "d_empty" is a category that no cell has
@@ -454,8 +453,9 @@ def donor_data(request, tmp_path, deltacells_kwargs) -> tuple[CellariumData, ad.
 def _check_groups(
     result: ad.AnnData, adata: ad.AnnData, keys: list[str], values: np.ndarray | None = None, min_cells: int = 1
 ) -> None:
-    """Check the counts, statistics (of `values`, if given) and keys of each group of `result` against `adata`, and
-    that all the groups that have at least `min_cells` cells are there."""
+    """Check X (the summed counts, or the means of `values` if given, and then their standard deviations) and the keys
+    of each group of `result` against `adata`, and that all the groups that have at least `min_cells` cells are
+    there."""
     x = adata[:, result.var_names].X
     groups = {group: cells for group, cells in adata.obs.groupby(keys, observed=True).indices.items()}
     assert len(result) == sum(len(cells) >= min_cells for cells in groups.values())
@@ -463,10 +463,10 @@ def _check_groups(
         group = tuple(result.obs[key].iloc[i] for key in keys)
         cells = groups[group[0] if len(keys) == 1 else group]
         assert result.obs["n_cells"].iloc[i] == len(cells)
-        np.testing.assert_array_equal(result.layers["counts"][i].toarray()[0], x[cells].sum(0))
         if values is None:
+            np.testing.assert_array_equal(result.X[i].toarray()[0], x[cells].sum(0))
             continue
-        np.testing.assert_allclose(result.layers["pseudobulk_mean"][i], values[cells].mean(0), rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(result.X[i], values[cells].mean(0), rtol=1e-4, atol=1e-5)
         if len(cells) > 1:
             np.testing.assert_allclose(
                 result.layers["pseudobulk_std"][i], values[cells].std(0, ddof=1), rtol=1e-4, atol=1e-5
@@ -485,17 +485,18 @@ def test_pseudobulk_by_several_columns(donor_data, fits):
     expected = adata.obs.groupby(["donor", "cell_type"], observed=True).size().index
     assert list(zip(result.obs["donor"], result.obs["cell_type"])) == list(expected)
     assert result.obs_names[0] == f"{expected[0][0]}_{expected[0][1]}"
-    assert result.layers["counts"].dtype == np.int32
+    assert isinstance(result.X, np.ndarray) and result.X.dtype == np.float32
+    assert set(result.layers) == {"pseudobulk_std"}
+    assert result.uns["pseudobulk"]["X"] == "mean of normalize_total > log1p of the counts"
     # condition is the same for each donor, so it is carried over; n_counts varies, so it is not
     assert list(result.obs.columns) == ["n_cells", "donor", "cell_type", "condition"]
     assert list(result.obs["condition"]) == [_CONDITION_OF_DONOR[d] for d in result.obs["donor"]]
     assert isinstance(result.obs["condition"].dtype, pd.CategoricalDtype)
 
-    # one pass, for the requested statistics and for the raw counts, which are then reused
+    # one pass, whose statistics are then reused
     assert len(fits) == 1
     assert "onepass_norm1e4_log1p_grouped_by_donor+cell_type" in cdata.trained_modules
-    assert "onepass_raw_sums_grouped_by_donor+cell_type" in cdata.trained_modules
-    pseudobulk(cdata, batch_key=["donor", "cell_type"], accelerator="cpu")
+    pseudobulk(cdata, batch_key=["donor", "cell_type"], normalize_total=True, log1p=True, accelerator="cpu")
     assert len(fits) == 1
 
 
@@ -524,29 +525,33 @@ def test_pseudobulk_checks_the_memory_before_the_pass(donor_data, monkeypatch, f
     assert fits == []
 
 
-def test_pseudobulk_a_chunk_of_the_features_at_a_time_matches_all_at_once(donor_data, monkeypatch, fits):
+@pytest.mark.parametrize("transformed", [False, True], ids=["sums", "means"])
+def test_pseudobulk_a_chunk_of_the_features_at_a_time_matches_all_at_once(donor_data, monkeypatch, fits, transformed):
     cdata, adata = donor_data
     module = importlib.import_module("cellarium.ml.api.preprocessing.pseudobulk")
     features_per_pass = module._features_per_pass
     monkeypatch.setattr(module, "_features_per_pass", lambda *args: min(5, features_per_pass(*args)))
     monkeypatch.setattr(module, "_CHUNK_BYTES", 4 * adata.n_vars * 3)  # sparse blocks of 3 rows
     keys = ["donor", "cell_type"]
-    options: dict[str, Any] = dict(normalize_total=True, log1p=True, zscore=True, variance=True, accelerator="cpu")
-    chunked = pseudobulk(cdata, keys, **options)
+    options: dict[str, Any] = dict(normalize_total=transformed, log1p=transformed, zscore=True, variance=True)
+    chunked = pseudobulk(cdata, keys, accelerator="cpu", **options)
 
     # three passes (of 5, 5 and 2 of the 12 genes), whose statistics are not kept
     assert len(fits) == 3
     assert not any("features" in key for key in cdata.trained_modules)
-    _check_groups(chunked, adata, keys)
-    assert chunked.layers["counts"].dtype == np.int32
+    if not transformed:
+        _check_groups(chunked, adata, keys)
+        assert chunked.X.dtype == np.int32
 
     monkeypatch.setattr(module, "_features_per_pass", features_per_pass)
-    whole = pseudobulk(cdata, keys, **options)
+    whole = pseudobulk(cdata, keys, accelerator="cpu", **options)
     assert len(fits) == 4
-    # each cell normalized by its total of all the genes, not of those of a chunk
-    for layer in ["pseudobulk_mean", "pseudobulk_std"]:
-        np.testing.assert_allclose(chunked.layers[layer], whole.layers[layer], rtol=1e-5, atol=1e-6)
-    assert (chunked.layers["counts"] != whole.layers["counts"]).nnz == 0
+    # with normalize_total, each cell normalized by its total of all the genes, not of those of a chunk
+    if transformed:
+        np.testing.assert_allclose(chunked.X, whole.X, rtol=1e-5, atol=1e-6)
+    else:
+        assert (chunked.X != whole.X).nnz == 0
+    np.testing.assert_allclose(chunked.layers["pseudobulk_std"], whole.layers["pseudobulk_std"], rtol=1e-5, atol=1e-6)
 
 
 def test_pseudobulk_leaves_out_groups_without_cells(donor_data):
