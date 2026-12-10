@@ -274,8 +274,10 @@ def test_highly_variable_genes_seurat_v3_after_cnmf_statistics_reads_the_data_on
 def test_highly_variable_genes_seurat_v3_picks_the_accumulator_dtype_from_the_device(
     cdata, monkeypatch, device, expected_dtype
 ):
-    # the device is faked: only the model's dtype is looked at (the fit itself runs on the cpu)
+    # the device is faked: only the model's dtype is looked at (the fit itself runs on the cpu), and the memory check
+    # does not ask the faked device how much memory it has
     monkeypatch.setattr("cellarium.ml.api._data_transforms.resolve_device", lambda accelerator: torch.device(device))
+    monkeypatch.setattr(_data_transforms, "memory_available", lambda accelerator: {"the host": 2**40})
     highly_variable_genes(cdata, n_top_genes=10, flavor="seurat_v3", accelerator="cpu")
     model = cdata.trained_modules["hvg_seurat_v3"].module.model
     assert isinstance(model, HVGSeuratV3)
