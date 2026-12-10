@@ -1,11 +1,14 @@
 # Copyright Contributors to the Cellarium project.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import os
+import signal
 from pathlib import Path
 from types import SimpleNamespace
 
 import lightning.pytorch as pl
 import numpy as np
+import psutil
 import pytest
 import torch
 
@@ -15,7 +18,7 @@ from cellarium.ml.data import DistributedAnnDataCollection
 from cellarium.ml.transforms import Filter, Log1p, NormalizeTotal
 from cellarium.ml.utilities.core import train_val_split
 from cellarium.ml.utilities.data import AnnDataField, collate_fn, densify
-from tests.common import USE_CUDA, BoringModel, CrashingModel
+from tests.common import USE_CUDA, BoringDataset, BoringModel, CrashingModel
 
 
 @pytest.mark.parametrize(
@@ -304,3 +307,24 @@ def test_a_dataloader_with_workers_shares_tensors_by_file_name(monkeypatch: pyte
     assert strategies == []  # no workers: nothing is shared
     datamodule_module.make_dataloader(dataset, collate_fn=collate_fn, num_workers=1)
     assert strategies == ["file_system"]
+
+
+def _ignores_sigint(pid: int) -> bool:
+    with open(f"/proc/{pid}/status") as status:
+        ignored = next(int(line.split()[1], 16) for line in status if line.startswith("SigIgn:"))
+    return bool(ignored & (1 << (signal.SIGINT - 1)))
+
+
+@pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="reads the signal dispositions in /proc")
+def test_dataloader_workers_and_their_shm_managers_ignore_sigint() -> None:
+    # Jupyter in VS Code interrupts a kernel by sending SIGINT to each of its descendants: a torch_shm_manager that
+    # dies of it makes torch abort the process that next frees a tensor whose file it managed (a crash of the kernel)
+    loader = datamodule_module.make_dataloader(BoringDataset(np.zeros((8, 1000))), collate_fn=collate_fn, num_workers=2)
+    iterator = iter(loader)
+    next(iterator)  # the workers have made a batch, and so have started their torch_shm_manager
+    children = psutil.Process().children(recursive=True)
+    workers = [p for p in children if p.ppid() == os.getpid()]
+    managers = [p for p in children if p.name() == "torch_shm_manager" and p.ppid() in {w.pid for w in workers}]
+    assert len(workers) == 2 and len(managers) == 2
+    assert all(_ignores_sigint(p.pid) for p in workers + managers)
+    del iterator
