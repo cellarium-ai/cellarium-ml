@@ -16,7 +16,7 @@ from cellarium.ml import CellariumPipeline
 from cellarium.ml.api._cell_ids import CELL_ID_COLUMN
 from cellarium.ml.api._features import feature_mask
 from cellarium.ml.api._view_collections import load_counts, load_counts_of_columns, unwrap_collection
-from cellarium.ml.api.utils import release_unused_memory
+from cellarium.ml.api.utils import anndata_frame, release_unused_memory
 from cellarium.ml.data import DistributedAnnDataCollection
 from cellarium.ml.models import IncrementalPCA, SingleCellVariationalInference
 from cellarium.ml.utilities.data import collate_fn
@@ -314,7 +314,7 @@ def to_anndata(
             x.sort_indices()
         obs["total_count_all_genes"] = gene_count_n.astype(np.float32)
         var = var.iloc[columns]
-    adata = anndata.AnnData(X=x, obs=obs, var=var, obsm=obsm)
+    adata = anndata.AnnData(X=x, obs=anndata_frame(obs), var=anndata_frame(var), obsm=obsm)
     # the passes over the data above leave a lot of freed memory in the heap: give it back before the caller goes on
     release_unused_memory()
     return adata

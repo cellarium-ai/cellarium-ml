@@ -23,7 +23,7 @@ from cellarium.ml.api._data_transforms import (
 from cellarium.ml.api._datamodule_context import check_batch_key
 from cellarium.ml.api._features import feature_mask
 from cellarium.ml.api.cellariumdata import CellariumData
-from cellarium.ml.api.utils import release_unused_memory
+from cellarium.ml.api.utils import anndata_frame, release_unused_memory
 from cellarium.ml.models import OnePassMeanVarStd
 
 # the eps of the z-scoring, added to the standard deviation of each gene
@@ -141,7 +141,9 @@ def pseudobulk(
               cells of each group (dense float32; 0 for a group of one cell).
             - ``obs["n_cells"]``: number of cells in each group.
             - ``obs[key]`` for each column of ``batch_key``, and the columns of ``obs_columns``, with their dtypes
-              (a categorical column keeps the categories that are in the result).
+              (a categorical column keeps the categories that are in the result), but for strings, which are
+              categorical (see :func:`~cellarium.ml.api.utils.anndata_frame`), so that the result can be written to
+              h5ad.
             - ``uns["pseudobulk"]``: what ``X`` is (``"X"``, for example ``"sum of the raw counts"`` or
               ``"mean of normalize_total > log1p of the counts"``), the ``batch_key`` and the ``min_cells``.
         The ``obs_names`` are the values of ``batch_key``, joined with ``"_"`` for several columns.
@@ -241,14 +243,16 @@ def pseudobulk(
     obs.insert(0, "n_cells", n_cells_b[:n_kept])
     labels = obs[list(keys)].astype(str)
     names = labels.iloc[:, 0] if len(keys) == 1 else labels.apply("_".join, axis=1)
-    obs.index = pd.Index(names.to_numpy(), name=keys[0] if len(keys) == 1 else None)
+    # not named after a column of batch_key, which has the same values as a column of its own: anndata does not write
+    # an index named as a column with values of another dtype
+    obs.index = pd.Index(names.to_numpy())
 
     steps = [*(["normalize_total"] if normalize_total else []), *(["log1p"] if log1p else [])]
     contents = f"mean of {' > '.join(steps)} of the counts" if transformed else "sum of the raw counts"
     result = anndata.AnnData(
         X=x,
-        obs=obs,
-        var=cdata.var.loc[var_names].copy(),  # in the order of the statistics
+        obs=anndata_frame(obs),
+        var=anndata_frame(cdata.var.loc[var_names]),  # in the order of the statistics
         layers=dense,
         uns={
             "pseudobulk": {

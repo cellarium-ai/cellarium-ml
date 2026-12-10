@@ -67,6 +67,31 @@ def resolve_device(accelerator: Literal["cpu", "mps", "cuda", "auto"]) -> torch.
     return torch.device(accelerator)
 
 
+def anndata_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    ``df`` (the ``obs`` or ``var`` of an AnnData that an api function returns) without pandas' nullable ``string``
+    dtype, which every version of anndata can write to h5ad: a ``string`` column becomes categorical (AnnData's usual
+    type for strings, which anndata also makes of object strings when it writes them), the ``string`` categories of a
+    categorical column become object ones, and a ``string`` index becomes an object one. Missing values stay missing.
+    Nullable integers and booleans stay as they are: anndata writes them.
+
+    Inside cellarium, values computed for some of the cells (``obs_computed``) are nullable on purpose, and deltacells
+    gives the ``var`` of its datasets the ``string`` index of the parquet file it reads it from; anndata (from 0.11)
+    writes ``string`` arrays only with ``anndata.settings.allow_write_nullable_strings``, as anndata before 0.11 cannot
+    read them.
+    """
+    df = df.copy(deep=False)  # the columns that change are replaced, so those of `df` stay as they are
+    for name, column in df.items():
+        if isinstance(column.dtype, pd.StringDtype):
+            df[name] = pd.Categorical(column.to_numpy(dtype=object, na_value=None))
+        elif isinstance(column.dtype, pd.CategoricalDtype) and isinstance(column.cat.categories.dtype, pd.StringDtype):
+            categories = column.cat.categories.astype(object)
+            df[name] = pd.Categorical.from_codes(column.cat.codes, categories=categories, ordered=column.cat.ordered)
+    if isinstance(df.index.dtype, pd.StringDtype):
+        df.index = df.index.astype(object)
+    return df
+
+
 def release_unused_memory() -> None:
     """
     Give memory that this process has freed back to the operating system, as far as the platform allows.

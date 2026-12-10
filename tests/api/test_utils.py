@@ -13,6 +13,7 @@ import torch
 from cellarium.ml.api import utils
 from cellarium.ml.api.utils import (
     RestoreBestTrainableWeights,
+    anndata_frame,
     get_h5ad_file_var_names_g,
     get_h5ad_files_limits,
     get_h5ad_files_obs_info,
@@ -302,3 +303,32 @@ def test_release_unused_memory_clears_the_cublas_workspaces_before_emptying_the_
     monkeypatch.delattr(torch._C, "_cuda_clearCublasWorkspaces")
     release_unused_memory()
     assert calls == ["cache"]
+
+
+def test_anndata_frame_has_no_nullable_strings_and_writes_without_the_setting(tmp_path):
+    df = pd.DataFrame(
+        {
+            "label": pd.array(["a", None, "b"], dtype="string"),
+            "kind": pd.Categorical(["y", "x", "y"], categories=pd.Index(["y", "x"], dtype="string"), ordered=True),
+            "count": pd.array([1, None, 3], dtype="Int64"),
+        },
+        index=pd.Index(["g0", "g1", "g2"], dtype="string", name="gene"),
+    )
+    converted = anndata_frame(df)
+
+    assert isinstance(converted["label"].dtype, pd.CategoricalDtype)
+    assert converted["label"].cat.categories.dtype == object
+    assert converted["label"].isna().tolist() == [False, True, False]
+    assert converted["label"].astype(object).tolist()[::2] == ["a", "b"]
+    assert converted["kind"].cat.categories.tolist() == ["y", "x"] and converted["kind"].cat.ordered
+    assert converted["kind"].cat.categories.dtype == object and converted["kind"].tolist() == ["y", "x", "y"]
+    assert converted["count"].dtype == "Int64"  # anndata writes nullable integers
+    assert converted.index.dtype == object and converted.index.name == "gene"
+    assert df["label"].dtype == "string" and df.index.dtype == "string"  # df is left as it was
+
+    adata = ad.AnnData(obs=converted)
+    with ad.settings.override(allow_write_nullable_strings=False):
+        adata.write_h5ad(tmp_path / "frame.h5ad")
+    read = ad.read_h5ad(tmp_path / "frame.h5ad")
+    assert read.obs["label"].isna().tolist() == [False, True, False]
+    assert read.obs_names.tolist() == ["g0", "g1", "g2"]

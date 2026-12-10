@@ -560,7 +560,7 @@ def test_pseudobulk_leaves_out_groups_without_cells(donor_data):
 
     # the category "d_empty" has no cells
     assert list(result.obs_names) == ["d0", "d1", "d2"]
-    assert result.obs.index.name == "donor"
+    assert result.obs.index.name is None
     _check_groups(result, adata, ["donor"])
     assert list(result.obs["condition"]) == ["control", "control", "treated"]
 
@@ -570,6 +570,21 @@ def test_pseudobulk_leaves_out_groups_without_cells(donor_data):
         "control_d0",
         "treated_d2",
     ]
+
+
+def test_pseudobulk_writes_to_h5ad_without_nullable_strings(donor_data, tmp_path):
+    cdata, adata = donor_data
+    # a string computed for the cells, one per donor (nullable inside cellarium), and the string var index of deltacells
+    cdata.obs_computed["site"] = np.where(adata.obs["donor"] == "d0", "north", "south")
+    cdata._var = cdata.var.set_axis(cdata.var.index.astype("string"))
+
+    result = pseudobulk(cdata, batch_key="donor", obs_columns=["site"], accelerator="cpu")
+
+    assert isinstance(result.obs["site"].dtype, pd.CategoricalDtype)
+    assert result.var.index.dtype == object
+    with ad.settings.override(allow_write_nullable_strings=False):
+        result.write_h5ad(tmp_path / "pseudobulk.h5ad")
+    assert ad.read_h5ad(tmp_path / "pseudobulk.h5ad").obs["site"].tolist() == ["north", "south", "south"]
 
 
 def test_pseudobulk_obs_columns(donor_data):
