@@ -24,7 +24,7 @@ from cellarium.ml.api._data_transforms import (
     SeuratV3Recipe,
     fit_or_reuse,
 )
-from cellarium.ml.api.preprocessing import highly_variable_genes, pseudobulk
+from cellarium.ml.api.preprocessing import calculate_qc_metrics, highly_variable_genes, pseudobulk
 from cellarium.ml.models import HVGSeuratV3, OnePassMeanVarStd
 from cellarium.ml.transforms import Densify
 
@@ -184,8 +184,7 @@ def test_highly_variable_genes_seurat_of_genes_included_selects_from_their_stati
     np.testing.assert_allclose(
         hvg_df.loc[kept, "dispersions_norm"], expected.var["dispersions_norm"], rtol=1e-3, atol=1e-4
     )
-    if batch_key is None:
-        assert set(hvg_df.index[hvg_df["highly_variable"]]) == set(expected.var_names[expected.var["highly_variable"]])
+    assert set(hvg_df.index[hvg_df["highly_variable"]]) == set(expected.var_names[expected.var["highly_variable"]])
     assert not hvg_df.loc[~mask, "highly_variable"].any()
     assert len(fits) == 1  # the statistics of all the genes serve: one pass
 
@@ -420,8 +419,32 @@ def donor_data(request, tmp_path, deltacells_kwargs) -> tuple[CellariumData, ad.
     Cells of three cell types from three donors, with the donor-level obs column ``condition`` and the per-cell
     ``n_counts``, as a CellariumData (of h5ad files or a deltacells dataset) and as the AnnData it was written from.
     """
+    return _donor_data(request.param, tmp_path, deltacells_kwargs)
+
+
+@pytest.fixture(params=["h5ad", "deltacells"])
+def combined_donor_data(request, tmp_path, deltacells_kwargs) -> tuple[CellariumData, ad.AnnData]:
+    """
+    Data like `donor_data`, with the column ``donor_cell_type`` of the combinations of the two that the cells have,
+    of enough cells and genes for the highly variable genes of each group not to be decided by ties (a gene alone in
+    its bin of mean expression has a normalized dispersion of exactly 1, two genes have ±1/√2, and which of those
+    tied at the cutoff are chosen comes down to rounding).
+    """
+    return _donor_data(request.param, tmp_path, deltacells_kwargs, combined=True, n_cells=600, n_genes=150)
+
+
+def _donor_data(
+    kind: str,
+    tmp_path,
+    deltacells_kwargs: dict,
+    combined: bool = False,
+    missing_donor: bool = False,
+    n_cells: int = 60,
+    n_genes: int = 12,
+) -> tuple[CellariumData, ad.AnnData]:
+    """The data of `donor_data` (of ``n_cells`` cells and ``n_genes`` genes, in two files), with ``donor_cell_type``
+    if ``combined``, and without a donor for one cell if ``missing_donor``."""
     rng = np.random.default_rng(1)
-    n_cells, n_genes = 60, 12
     donors = rng.choice(_DONORS[:3], size=n_cells)
     obs = pd.DataFrame(
         {
@@ -432,16 +455,25 @@ def donor_data(request, tmp_path, deltacells_kwargs) -> tuple[CellariumData, ad.
         },
         index=[f"cell{i}" for i in range(n_cells)],
     )
+    if combined:
+        obs["donor_cell_type"] = (obs["donor"].astype(str) + "_" + obs["cell_type"].astype(str)).astype("category")
+    if missing_donor:
+        obs.loc["cell3", "donor"] = np.nan
     x = rng.poisson(lam=rng.lognormal(1.0, 1.5, size=n_genes), size=(n_cells, n_genes)).astype(np.float32)
     adata = ad.AnnData(X=x, obs=obs, var=pd.DataFrame(index=[f"gene{k}" for k in range(n_genes)]))
     h5ad_paths = []
-    for i, cells in enumerate([slice(0, 30), slice(30, 60)]):
+    half = n_cells // 2
+    for i, cells in enumerate([slice(0, half), slice(half, n_cells)]):
         path = tmp_path / f"donors_{i}.h5ad"
         part = adata[cells].copy()
         part.X = sp.csr_matrix(part.X)
+        if combined:  # (the copy drops the combinations that the cells of the file do not have)
+            part.obs["donor_cell_type"] = part.obs["donor_cell_type"].cat.set_categories(
+                obs["donor_cell_type"].cat.categories
+            )
         part.write_h5ad(path)
         h5ad_paths.append(str(path))
-    if request.param == "h5ad":
+    if kind == "h5ad":
         return CellariumData(h5ad_paths=h5ad_paths), adata
     pytest.importorskip("deltacells._core")
     from cellarium.ml.api import create_deltacells_dataset
@@ -596,3 +628,83 @@ def test_pseudobulk_obs_columns(donor_data):
         pseudobulk(cdata, batch_key="donor", obs_columns=["condition", "n_counts"], accelerator="cpu")
     with pytest.raises(KeyError):
         pseudobulk(cdata, batch_key="donor", obs_columns=["no_such_column"], accelerator="cpu")
+
+
+# --- a batch_key of several columns --------------------------------------------------------------
+
+
+def test_highly_variable_genes_seurat_of_several_batch_columns_matches_scanpy(combined_donor_data):
+    cdata, adata = combined_donor_data
+    expected = adata.copy()
+    sc.pp.normalize_total(expected, target_sum=10_000)
+    sc.pp.log1p(expected)
+    sc.pp.highly_variable_genes(expected, flavor="seurat", n_top_genes=20, batch_key="donor_cell_type")
+
+    hvg_df = highly_variable_genes(
+        cdata, n_top_genes=20, flavor="seurat", batch_key=["donor", "cell_type"], accelerator="cpu"
+    ).loc[expected.var_names]
+
+    assert hvg_df["highly_variable"].tolist() == expected.var["highly_variable"].tolist()
+    np.testing.assert_array_equal(hvg_df["highly_variable_nbatches"], expected.var["highly_variable_nbatches"])
+    np.testing.assert_array_equal(hvg_df["highly_variable_intersection"], expected.var["highly_variable_intersection"])
+    for column in ("means", "dispersions", "dispersions_norm"):
+        np.testing.assert_allclose(hvg_df[column], expected.var[column], rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("flavor", ["seurat", "seurat_v3"])
+def test_highly_variable_genes_of_several_batch_columns_equals_one_column_of_their_combinations(
+    combined_donor_data, fits, flavor
+):
+    cdata, _ = combined_donor_data
+    several = highly_variable_genes(
+        cdata, n_top_genes=20, flavor=flavor, batch_key=["donor", "cell_type"], accelerator="cpu"
+    )
+    combined = highly_variable_genes(
+        cdata, n_top_genes=20, flavor=flavor, batch_key="donor_cell_type", accelerator="cpu"
+    )
+
+    pd.testing.assert_frame_equal(several, combined, check_exact=False, rtol=1e-5)
+    grouped = {"seurat": "onepass_norm1e4", "seurat_v3": "hvg_seurat_v3"}[flavor] + "_grouped_by_donor+cell_type"
+    assert grouped in cdata.trained_modules
+    # a second call with the same columns reads nothing
+    n_passes = len(fits)
+    highly_variable_genes(cdata, n_top_genes=10, flavor=flavor, batch_key=["donor", "cell_type"], accelerator="cpu")
+    assert len(fits) == n_passes
+
+
+def test_calculate_qc_metrics_of_several_batch_columns_counts_the_groups_that_detect_each_feature(
+    combined_donor_data,
+):
+    cdata, adata = combined_donor_data
+    calculate_qc_metrics(cdata, batch_key=["donor", "cell_type"], accelerator="cpu")
+
+    detected = pd.DataFrame(np.asarray(adata.X) > 0, index=adata.obs_names, columns=adata.var_names)
+    expected = detected.groupby([adata.obs["donor"], adata.obs["cell_type"]], observed=True).any().sum()
+    n_batches = cdata.var_computed["n_batches_nonzero_by_donor+cell_type"]
+    np.testing.assert_array_equal(n_batches.loc[adata.var_names], expected.to_numpy())
+    assert "qc_metrics_grouped_by_donor+cell_type" in cdata.trained_modules
+
+    calculate_qc_metrics(cdata, batch_key="donor_cell_type", var_only=True, accelerator="cpu")
+    np.testing.assert_array_equal(n_batches, cdata.var_computed["n_batches_nonzero_by_donor_cell_type"])
+
+
+def test_a_batch_key_of_one_column_is_that_column(cdata, fits):
+    highly_variable_genes(cdata, n_top_genes=5, flavor="seurat_v3", batch_key=["cell_type"], accelerator="cpu")
+    assert fits[-1] == [SeuratV3Recipe(batch_key="cell_type")]
+    assert "hvg_seurat_v3_by_cell_type" in cdata.trained_modules
+
+
+@pytest.mark.parametrize("kind", ["h5ad", "deltacells"])
+def test_several_batch_columns_must_be_categorical_with_a_value_for_every_cell(kind, tmp_path, deltacells_kwargs, fits):
+    if kind == "deltacells":
+        pytest.importorskip("deltacells._core")
+    cdata, _ = _donor_data(kind, tmp_path, deltacells_kwargs, missing_donor=True)
+    with pytest.raises(ValueError, match=r"obs\['donor'\] has no value for 1 cells"):
+        highly_variable_genes(cdata, flavor="seurat", batch_key=["donor", "cell_type"], accelerator="cpu")
+    with pytest.raises(ValueError, match=r"obs\['donor'\] has no value for 1 cells"):
+        calculate_qc_metrics(cdata, batch_key=["donor", "cell_type"], accelerator="cpu")
+    with pytest.raises(ValueError, match="not a categorical obs column"):
+        highly_variable_genes(cdata, flavor="seurat", batch_key=["cell_type", "n_counts"], accelerator="cpu")
+    with pytest.raises(ValueError, match="repeated"):
+        calculate_qc_metrics(cdata, batch_key=["cell_type", "cell_type"], accelerator="cpu")
+    assert fits == []

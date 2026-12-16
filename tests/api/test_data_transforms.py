@@ -14,6 +14,7 @@ from cellarium.ml.api._data_transforms import (
     RAW_COUNTS,
     TPM,
     OnePassRecipe,
+    QCRecipe,
     SeuratV3Recipe,
     find_trained,
     fit_or_reuse,
@@ -21,6 +22,11 @@ from cellarium.ml.api._data_transforms import (
 from cellarium.ml.api.cellariumdata import TrainedModule
 from cellarium.ml.models import HVGSeuratV3, OnePassMeanVarStd
 from cellarium.ml.transforms import Densify, Log1p, NormalizeTotal
+
+# the batches of two obs columns: their combinations of values that the cells have
+_AB = ("a", "b")
+_GROUPS = (("x", "1"), ("y", "1"))
+_OTHER_GROUPS = (("x", "1"),)
 
 
 def test_onepass_recipe_defaults_are_those_of_normalize_total():
@@ -98,6 +104,25 @@ def test_seurat_v3_recipe_builds_the_module_without_writing_csv(cdata):
         (SeuratV3Recipe(), SeuratV3Recipe(batch_key="a"), False),  # the batches change what the model computes
         (SeuratV3Recipe(batch_key="a"), SeuratV3Recipe(), False),
         (SeuratV3Recipe(), OnePassRecipe(), False),
+        (
+            SeuratV3Recipe(batch_key=_AB, batch_groups=_GROUPS),
+            SeuratV3Recipe(batch_key=_AB, batch_groups=_GROUPS),
+            True,
+        ),
+        (
+            SeuratV3Recipe(batch_key=_AB, batch_groups=_GROUPS),
+            SeuratV3Recipe(batch_key=_AB, batch_groups=_OTHER_GROUPS),
+            False,
+        ),
+        (QCRecipe(batch_key=_AB, batch_groups=_GROUPS), QCRecipe(batch_key=_AB, batch_groups=_GROUPS), True),
+        (QCRecipe(batch_key=_AB, batch_groups=_GROUPS), QCRecipe(batch_key=_AB, batch_groups=_OTHER_GROUPS), False),
+        (QCRecipe(batch_key=_AB, batch_groups=_GROUPS), QCRecipe(batch_key="a"), False),
+        (QCRecipe(var_only=True), QCRecipe(batch_key=_AB, batch_groups=_GROUPS), True),  # any batches will do
+        (
+            QCRecipe(batch_key=_AB, batch_groups=_GROUPS, var_only=True),
+            QCRecipe(batch_key=_AB, batch_groups=_GROUPS),
+            True,
+        ),
     ],
 )
 def test_recipe_is_served_by(requested, cached, served):
@@ -157,10 +182,31 @@ def test_fingerprint_describes_what_is_computed():
         (OnePassRecipe(normalize_total=False, eps=0.1), "onepass_raw"),  # eps does nothing without normalization
         (SeuratV3Recipe(), "hvg_seurat_v3"),
         (SeuratV3Recipe(batch_key="donor"), "hvg_seurat_v3_by_donor"),
+        (SeuratV3Recipe(batch_key=_AB, batch_groups=_GROUPS), "hvg_seurat_v3_grouped_by_a+b"),
+        (QCRecipe(batch_key="donor"), "qc_metrics_by_donor"),
+        (QCRecipe(batch_key=_AB, batch_groups=_GROUPS, var_only=True), "qc_metrics_var_grouped_by_a+b"),
     ],
 )
 def test_recipe_keys_name_the_statistics(recipe, key):
     assert recipe.key() == key
+
+
+@pytest.mark.parametrize("recipe_class", [OnePassRecipe, SeuratV3Recipe, QCRecipe])
+def test_several_batch_columns_need_their_groups(recipe_class):
+    assert recipe_class(batch_key=_AB, batch_groups=_GROUPS).fingerprint().endswith(" by a x b (2 groups)")
+    with pytest.raises(ValueError, match="batch_groups go with"):
+        recipe_class(batch_key=_AB)
+    with pytest.raises(ValueError, match="batch_groups go with"):
+        recipe_class(batch_key="a", batch_groups=_GROUPS)
+
+
+@pytest.mark.parametrize("recipe", [SeuratV3Recipe(batch_key="a"), QCRecipe(batch_key="a")])
+def test_a_recipe_saved_before_batch_groups_existed_still_matches(recipe):
+    # a session saved before the recipe had batch_groups unpickles without the attribute: it reads the default
+    old = object.__new__(type(recipe))
+    object.__setattr__(old, "__dict__", {k: v for k, v in vars(recipe).items() if k != "batch_groups"})
+    assert old == recipe and old.is_served_by(recipe) and recipe.is_served_by(old)
+    assert old.batch_keys() == recipe.batch_keys()
 
 
 def test_onepass_recipe_without_normalization_has_no_cpu_transforms(cdata):

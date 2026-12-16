@@ -243,17 +243,20 @@ def test_hvg_seurat_matches_scanpy_exactly(batched: bool, n_top_genes: int | Non
     adata = _synthetic_log1p_adata()
     x_counts = np.expm1(adata.X.astype(np.float64))
     mean_np, var_np = _mean_var_ddof1(x_counts)
-    kwargs = {}
+    batch_mean_bg = batch_var_bg = batch_ids = None
     if batched:
-        batches = list(adata.obs["batch"].cat.categories)
-        moments = [_mean_var_ddof1(x_counts[(adata.obs["batch"] == b).to_numpy()]) for b in batches]
-        kwargs = dict(
-            batch_mean_bg=torch.tensor(np.stack([m for m, _ in moments])),
-            batch_var_bg=torch.tensor(np.stack([v for _, v in moments])),
-            batch_ids=batches,
-        )
+        batch_ids = list(adata.obs["batch"].cat.categories)
+        moments = [_mean_var_ddof1(x_counts[(adata.obs["batch"] == b).to_numpy()]) for b in batch_ids]
+        batch_mean_bg = torch.tensor(np.stack([m for m, _ in moments]))
+        batch_var_bg = torch.tensor(np.stack([v for _, v in moments]))
     our_df = seurat_compute_highly_variable_genes(
-        list(adata.var_names), torch.tensor(mean_np), torch.tensor(var_np), n_top_genes=n_top_genes, **kwargs
+        list(adata.var_names),
+        torch.tensor(mean_np),
+        torch.tensor(var_np),
+        n_top_genes=n_top_genes,
+        batch_mean_bg=batch_mean_bg,
+        batch_var_bg=batch_var_bg,
+        batch_ids=batch_ids,
     )
     sc_df = sc.pp.highly_variable_genes(
         adata, flavor="seurat", n_top_genes=n_top_genes, batch_key="batch" if batched else None, inplace=False
