@@ -136,7 +136,7 @@ class Geneformer(CellariumModel, PredictMixin):
         if feature_deletion:
             if not all([g in self.var_names_g for g in feature_deletion]):
                 raise ValueError("Some feature_deletion elements are not in self.var_names_g")
-            deletion_logic_g = np.isin(self.var_names_g, feature_deletion)
+            deletion_logic_g = torch.as_tensor(np.isin(self.var_names_g, feature_deletion), device=x_ng.device)
             x_ng[:, deletion_logic_g] = 0
         if feature_activation:
             max_val = x_ng.max()
@@ -145,7 +145,7 @@ class Geneformer(CellariumModel, PredictMixin):
                 if feature_logic_g.sum() != 1:
                     raise ValueError(f"feature_activation element {g} is not in self.var_names_g")
                 top_rank_value = max_val + i + 1
-                x_ng[:, feature_logic_g] = top_rank_value
+                x_ng[:, torch.as_tensor(feature_logic_g, device=x_ng.device)] = top_rank_value
 
         # tokenize and sort to give rank-ordered inputs
         input_ids, attention_mask = self.tokenize(x_ng)
