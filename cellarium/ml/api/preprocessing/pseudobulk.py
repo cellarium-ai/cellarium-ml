@@ -22,6 +22,7 @@ from cellarium.ml.api._data_transforms import (
 )
 from cellarium.ml.api._datamodule_context import check_batch_key
 from cellarium.ml.api._features import feature_mask
+from cellarium.ml.api._groups import Groups, batch_key_columns
 from cellarium.ml.api.cellariumdata import CellariumData
 from cellarium.ml.api.utils import anndata_frame, release_unused_memory
 from cellarium.ml.models import OnePassMeanVarStd
@@ -34,41 +35,6 @@ _ACCUMULATOR_DTYPE: Literal["float32"] = "float32"
 
 # the rows of the sums that are made into a sparse matrix at a time (as dense float32 of all the features)
 _CHUNK_BYTES = 2**28
-
-
-class _Groups:
-    """
-    The groups of the cells by the values of the ``obs`` columns ``keys``, read from ``obs`` (not from the counts):
-    each cell's group (``ids``, numbered in the order of the groups' first cells), the first cell of each group, and
-    the codes of the columns.
-    """
-
-    def __init__(self, cdata: CellariumData, keys: tuple[str, ...]):
-        self.keys = keys
-        _, self.columns, _ = cdata._group_codes(list(keys), dropna=False)
-        for key, (codes, _) in zip(keys, self.columns):
-            n_missing = int((codes < 0).sum())
-            if n_missing:
-                raise ValueError(
-                    f"The batch column obs[{key!r}] has no value for {n_missing} cells, but every cell needs a group. "
-                    "Give those cells a value (e.g. a category of their own), or leave them out (pseudobulk a view "
-                    "of the other cells)."
-                )
-        self.ids = _sampling.group_ids_of_columns(self.columns)
-        self.first = _sampling.first_cells(self.ids)
-        self.sizes = np.bincount(self.ids, minlength=len(self.first))
-
-    def labels(self, groups: np.ndarray) -> list[tuple[str, ...]]:
-        """The values of the columns ``keys`` of the ``groups``, as strings."""
-        values = [
-            np.asarray(_sampling.values_of(codes[self.first[groups]], labels)).astype(str)
-            for codes, labels in self.columns
-        ]
-        return list(zip(*values))
-
-    def sorted_order(self) -> np.ndarray:
-        """The groups sorted by the values of the columns, the first column first (by their category order)."""
-        return np.lexsort([codes[self.first] for codes, _ in reversed(self.columns)])
 
 
 def pseudobulk(
@@ -160,7 +126,7 @@ def pseudobulk(
         restricting ``obs_columns_to_validate`` to ``batch_key``) for the duration of the run, and
         restores the original state afterward.
     """
-    keys = _batch_key_columns(batch_key)
+    keys = batch_key_columns(batch_key)
     transformed = normalize_total or log1p
     if zscore and not (transformed or variance):
         raise ValueError("zscore z-scores the mean or the standard deviation: set normalize_total, log1p or variance.")
@@ -170,7 +136,7 @@ def pseudobulk(
         check_batch_key(cdata.datamodule, key)
 
     # the groups, sorted by their values; those of fewer than min_cells cells go to the last batch, which is dropped
-    groups = _Groups(cdata, keys)
+    groups = Groups(cdata, keys)
     order = groups.sorted_order()
     kept = order[groups.sizes[order] >= min_cells]
     if len(kept) == 0:
@@ -314,7 +280,7 @@ def _features_per_pass(
     return min(n_left, n_features)
 
 
-def _checked_cell_counts(model: OnePassMeanVarStd, groups: _Groups, kept: np.ndarray) -> np.ndarray:
+def _checked_cell_counts(model: OnePassMeanVarStd, groups: Groups, kept: np.ndarray) -> np.ndarray:
     """The number of cells of each batch of ``model``, checked against the sizes of the groups ``kept`` and the rest."""
     n_cells_b = model.x_size_b.cpu().numpy()
     n_left_out = groups.sizes.sum() - groups.sizes[kept].sum()
@@ -333,20 +299,6 @@ def _scaled(x_bg: torch.Tensor, shift_g: torch.Tensor | None, scale_g: torch.Ten
     if scale_g is not None:
         x_bg = x_bg / scale_g
     return x_bg.cpu().numpy()
-
-
-def _batch_key_columns(batch_key: Any) -> tuple[str, ...]:
-    if isinstance(batch_key, str):
-        keys: tuple[str, ...] = (batch_key,)
-    elif batch_key is None:
-        keys = ()
-    else:
-        keys = tuple(batch_key)
-    if not keys or not all(isinstance(key, str) and key for key in keys):
-        raise ValueError(f"batch_key must be an obs column, or a list of them, to group by. Got {batch_key!r}.")
-    if len(set(keys)) != len(keys):
-        raise ValueError(f"The columns of batch_key are repeated: {list(keys)}.")
-    return keys
 
 
 def _sparse_counts(model: OnePassMeanVarStd, n_rows: int, var_names: np.ndarray, row_step: int) -> list[sp.csr_matrix]:
@@ -398,7 +350,7 @@ def _stacked_rows(blocks: list[list[sp.csr_matrix]], n_columns: int) -> sp.csr_m
     return sp.csr_matrix((data, indices, indptr), shape=(n_rows, n_columns))
 
 
-def _obs(cdata: CellariumData, groups: _Groups, kept: np.ndarray, obs_columns: Sequence[str] | None) -> pd.DataFrame:
+def _obs(cdata: CellariumData, groups: Groups, kept: np.ndarray, obs_columns: Sequence[str] | None) -> pd.DataFrame:
     """
     The columns of the groups ``kept``: those of ``groups.keys``, and the ``obs_columns`` (or, if ``None``, the obs
     columns that have one value in each of these groups).

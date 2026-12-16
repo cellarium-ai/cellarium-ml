@@ -43,6 +43,14 @@ def test_a_view_has_the_ids_of_its_cells_in_the_root(cdata):
     assert view[[2, 4]].cell_ids.tolist() == POSITIONS[[2, 4]].tolist()
 
 
+def test_selecting_genes_by_indexing_raises_and_points_to_genes_included(cdata):
+    gene_mask = np.ones(cdata.var.shape[0], dtype=bool)
+    with pytest.raises(IndexError, match="genes_included"):
+        cdata[:, gene_mask]
+    with pytest.raises(IndexError, match="genes_included"):
+        cdata[POSITIONS][POSITIONS[:3], gene_mask]
+
+
 def test_to_deltacells_stores_the_ids_and_a_dataset_opened_on_its_own_has_them(cdata, tmp_path, deltacells_kwargs):
     view = cdata[POSITIONS]
     compact = _compact(view, tmp_path, deltacells_kwargs)

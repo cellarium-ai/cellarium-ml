@@ -63,10 +63,12 @@ class TokenEmbedding(nn.Module):
         Returns:
             Embedding tensor of shape ``(n, c, d)``.
         """
-        return sum(
-            self.embedding_dict[key](
+        embedding_ncd: torch.Tensor | None = None
+        for key, token_value_nc in token_value_nc_dict.items():
+            term_ncd = self.embedding_dict[key](
                 token_value_nc.unsqueeze(-1) if key in self.continuous_token_list else token_value_nc
-            )
-            * token_mask_nc_dict[key].unsqueeze(-1)
-            for i, (key, token_value_nc) in enumerate(token_value_nc_dict.items())
-        )
+            ) * token_mask_nc_dict[key].unsqueeze(-1)
+            embedding_ncd = term_ncd if embedding_ncd is None else embedding_ncd + term_ncd
+        if embedding_ncd is None:
+            raise ValueError("token_value_nc_dict is empty: there are no tokens to embed.")
+        return embedding_ncd

@@ -2,17 +2,18 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import warnings
+from collections.abc import Sequence
 from typing import Literal
 
 from cellarium.ml.api._data_transforms import QCRecipe, _fit_onepass_recipes, find_trained, store_qc_results
-from cellarium.ml.api._datamodule_context import check_batch_key
+from cellarium.ml.api._groups import resolve_batch_key
 from cellarium.ml.api.cellariumdata import CellariumData
 from cellarium.ml.models import QCMetrics
 
 
 def calculate_qc_metrics(
     cdata: CellariumData,
-    batch_key: str | None = None,
+    batch_key: str | Sequence[str] | None = None,
     accelerator: Literal["cpu", "mps", "cuda", "auto"] = "auto",
     var_only: bool = False,
 ) -> None:
@@ -41,7 +42,8 @@ def calculate_qc_metrics(
     statistics that the other api functions use, if they are not computed yet. It makes the pass if the metrics are
     not computed yet, or again if the feature types or :attr:`CellariumData.qc_feature_sets` have changed since, or for
     a ``batch_key`` that they were not computed with; otherwise it reads nothing. The fitted module is stored as
-    ``cdata.trained_modules["qc_metrics"]`` (or ``"qc_metrics_by_<batch_key>"``).
+    ``cdata.trained_modules["qc_metrics"]`` (or ``"qc_metrics_by_<batch_key>"``, or for several columns
+    ``"qc_metrics_grouped_by_<a>+<b>"``).
 
     With ``var_only``, only the per-feature metrics are computed, in a pass that fits nothing else, which is several
     times faster (on the CPU in particular): no per-cell metric is put in ``cdata.obs_computed``. The first pass over
@@ -53,16 +55,21 @@ def calculate_qc_metrics(
     Args:
         cdata: :class:`CellariumData` instance containing the data.
         batch_key: The categorical ``obs`` column of the batches, for the number of batches in which each feature is
-            detected.
+            detected, or a list of them, whose combinations of values that the cells have are the batches (for
+            example ``["assay", "suspension_type"]``, as if the columns were combined into one): then every cell needs
+            a value in each, and the metric is ``n_batches_nonzero_by_<a>+<b>``.
         accelerator: The accelerator to use for the pass, in ["cpu", "mps", "cuda", "auto"].
         var_only: Compute only the per-feature metrics (in ``cdata.var_computed``).
+
+    Raises:
+        ValueError: If a column of ``batch_key`` is not a categorical ``obs`` column of the data, or with several
+            columns a cell has no value in one of them.
 
     Warns:
         UserWarning: If some of the default sets of genes (mitochondrial, ribosomal, hemoglobin) were not detected
             (unless ``var_only``).
     """
-    if batch_key is not None:
-        check_batch_key(cdata.datamodule, batch_key)
+    batch_key, batch_groups = resolve_batch_key(cdata, batch_key)
     notes = {} if var_only else cdata.qc_feature_sets.notes
     if notes:
         missing = ", ".join(f"{name!r} ({note})" for name, note in notes.items())
@@ -72,7 +79,11 @@ def calculate_qc_metrics(
             stacklevel=2,
         )
 
-    recipe = QCRecipe(batch_key=batch_key, var_only=True) if var_only else QCRecipe.of(cdata, batch_key)
+    recipe = (
+        QCRecipe(batch_key=batch_key, var_only=True, batch_groups=batch_groups)
+        if var_only
+        else QCRecipe.of(cdata, batch_key, batch_groups)
+    )
     trained = find_trained(cdata, recipe)
     expected = {} if var_only else recipe.build_model(cdata).cell_metric_dtypes()
     if trained is None or any(name not in cdata.obs_computed for name in expected):
