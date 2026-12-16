@@ -2011,10 +2011,23 @@ class CellariumData:
 
         The view holds its cells in the order of the data, whatever the order of the selection, without repeats.
 
+        Only cells are selected: there is no gene axis, so ``cdata[cells, genes]`` (as in AnnData) raises an error. To
+        keep only some genes, pass them as ``genes_included`` to :meth:`to_anndata`, which drops the others as the
+        cells are read.
+
         Raises:
+            IndexError: If the selection is a tuple, as ``cdata[cells, genes]`` is.
             ValueError: If the selection is empty or has missing values.
             KeyError: If cells are selected by names that are not in the data.
         """
+        if isinstance(selection, tuple):
+            raise IndexError(
+                "CellariumData selects cells only, not genes: use cdata[cells], not cdata[cells, genes]. To keep only "
+                "some genes, pass them when the cells are read into memory, as in "
+                "cdata[cells].to_anndata(genes_included=genes), where genes is a boolean mask over the genes (such as "
+                "cdata.var_computed['n_cells_nonzero'] >= 100), a list of gene names, or the name of a boolean column "
+                "of var or var_computed. To run PCA or scVI on only some genes, set cdata.hvg to them instead."
+            )
         return CellariumDataView(self, self._selected_positions(selection))
 
     def select_cell_ids(self, cell_ids: Any) -> "CellariumDataView":
