@@ -18,10 +18,10 @@ def _hvg_seurat_single_batch(
     Compute binned dispersion statistics for one batch using the Seurat flavor.
 
     Returns a DataFrame with columns ``means``, ``dispersions``, ``dispersions_norm``,
-    ``mean_bin``. Index is a default integer range.
+    ``mean_bin``. Index is a default integer range. Computed in float64, as scanpy computes it.
     """
-    mean_g = mean_g.clone().float()
-    var_g = var_g.clone().float()
+    mean_g = mean_g.detach().cpu().double()
+    var_g = var_g.detach().cpu().double()
 
     mean_g[mean_g == 0] = 1e-12
     dispersion = var_g / mean_g
@@ -56,6 +56,57 @@ def _hvg_seurat_single_batch(
     return df
 
 
+def _top_genes(dispersion_norm: np.ndarray, n_top_genes: int) -> np.ndarray:
+    """
+    The ``n_top_genes`` genes of highest normalized dispersion, as scanpy selects them: those at least the
+    ``n_top_genes``-th highest of the normalized dispersions that are not NaN (all of them, with a warning, if there are
+    fewer), and never a gene whose normalized dispersion is NaN.
+    """
+    if n_top_genes > len(dispersion_norm):
+        logging.info("`n_top_genes` > `adata.n_var`, returning all genes.")
+        n_top_genes = len(dispersion_norm)
+    present = dispersion_norm[~np.isnan(dispersion_norm)]
+    if n_top_genes > len(present):
+        warnings.warn(
+            "`n_top_genes` > number of normalized dispersions, returning all genes with normalized dispersions.",
+            UserWarning,
+        )
+        n_top_genes = len(present)
+    if n_top_genes == 0:
+        return np.zeros(len(dispersion_norm), dtype=bool)
+    disp_cut_off = np.sort(present)[::-1][n_top_genes - 1]
+    logging.debug(f"the {n_top_genes} top genes correspond to a normalized dispersion cutoff of {disp_cut_off}")
+    return np.nan_to_num(dispersion_norm, nan=-np.inf) >= disp_cut_off
+
+
+def _in_bounds(
+    means: np.ndarray,
+    dispersion_norm: np.ndarray,
+    min_disp: float | None,
+    max_disp: float | None,
+    min_mean: float | None,
+    max_mean: float | None,
+) -> np.ndarray:
+    """The genes whose mean and normalized dispersion (NaN taken as 0, similar to Seurat) are within the cutoffs."""
+    dispersion_norm = np.nan_to_num(dispersion_norm)
+    return np.logical_and.reduce(
+        (
+            means > min_mean,
+            means < max_mean,
+            dispersion_norm > min_disp,
+            dispersion_norm < max_disp,
+        )
+    )
+
+
+def _nan_skipping_mean(x_bg: np.ndarray) -> np.ndarray:
+    """The mean over the batches of each column of ``x_bg``, of its values that are not NaN (NaN if there are none)."""
+    present_bg = ~np.isnan(x_bg)
+    n_g = present_bg.sum(axis=0)
+    sum_g = np.where(present_bg, x_bg, 0.0).sum(axis=0)
+    return np.where(n_g > 0, sum_g / np.maximum(n_g, 1), np.nan)
+
+
 def seurat_compute_highly_variable_genes(
     var_names_g: list | np.ndarray,
     mean_g: torch.Tensor,
@@ -85,9 +136,9 @@ def seurat_compute_highly_variable_genes(
         var_names_g:
             Ensembl gene ids.
         mean_g:
-            Overall gene expression means in count space (shape ``n_genes``).
+            Overall gene expression means in count space (shape ``n_genes``). Not used with batches.
         var_g:
-            Overall gene expression variances in count space (shape ``n_genes``).
+            Overall gene expression variances in count space (shape ``n_genes``). Not used with batches.
         n_top_genes:
             Number of highly-variable genes to keep.
         min_disp:
@@ -101,9 +152,10 @@ def seurat_compute_highly_variable_genes(
         n_bins:
             Number of bins for mean-expression binning.
         batch_mean_bg:
-            Per-batch means in count space of shape ``(n_batch, n_genes)``.
+            Per-batch means in count space of shape ``(n_batch, n_genes)``. Every batch counts (in
+            ``highly_variable_intersection``), so leave out batches without cells.
         batch_var_bg:
-            Per-batch variances in count space of shape ``(n_batch, n_genes)``.
+            Per-batch (sample) variances in count space of shape ``(n_batch, n_genes)``.
         batch_ids:
             Batch labels of length ``n_batch``.
 
@@ -111,7 +163,10 @@ def seurat_compute_highly_variable_genes(
         DataFrame indexed by ``var_names_g`` with columns ``highly_variable``,
         ``means``, ``dispersions``, ``dispersions_norm``, ``mean_bin``
         (single-batch), ``highly_variable_nbatches`` and
-        ``highly_variable_intersection`` (batch mode).
+        ``highly_variable_intersection`` (batch mode). With batches, as in scanpy, each batch's statistics are of the
+        genes detected in it (a gene with no counts in a batch has statistics of zero there, and is not highly variable
+        in it), and ``means``, ``dispersions`` and ``dispersions_norm`` are their averages over the batches (of the
+        values that are not NaN).
     """
     n_genes = len(var_names_g)
     if not (n_genes == len(mean_g) == len(var_g)):
@@ -130,8 +185,6 @@ def seurat_compute_highly_variable_genes(
             )
         return _get_highly_variable_genes_batched(
             var_names_g=var_names_g,
-            mean_g=mean_g,
-            var_g=var_g,
             batch_mean_bg=batch_mean_bg,
             batch_var_bg=batch_var_bg,
             batch_ids=batch_ids,
@@ -147,43 +200,18 @@ def seurat_compute_highly_variable_genes(
     df = _hvg_seurat_single_batch(mean_g, var_g, n_bins)
     df.index = var_names_g
 
-    dispersion_norm = df["dispersions_norm"].values
-    mean_log1p = df["means"].values
-
+    dispersion_norm = df["dispersions_norm"].to_numpy()
     if n_top_genes is not None:
-        dispersion_norm_nonan = dispersion_norm[~np.isnan(dispersion_norm)]
-        dispersion_norm_nonan[::-1].sort()
-        if n_top_genes > n_genes:
-            logging.info("`n_top_genes` > `adata.n_var`, returning all genes.")
-            n_top_genes = n_genes
-        if n_top_genes > len(dispersion_norm_nonan):
-            warnings.warn(
-                "`n_top_genes` > number of normalized dispersions, returning all genes with normalized dispersions.",
-                UserWarning,
-            )
-            n_top_genes = len(dispersion_norm_nonan)
-        disp_cut_off = dispersion_norm_nonan[n_top_genes - 1]
-        gene_subset = np.nan_to_num(dispersion_norm) >= disp_cut_off
-        logging.debug(f"the {n_top_genes} top genes correspond to a normalized dispersion cutoff of {disp_cut_off}")
+        df["highly_variable"] = _top_genes(dispersion_norm, n_top_genes)
     else:
-        dispersion_norm[np.isnan(dispersion_norm)] = 0  # similar to Seurat
-        gene_subset = np.logical_and.reduce(
-            (
-                mean_log1p > min_mean,
-                mean_log1p < max_mean,
-                dispersion_norm > min_disp,
-                dispersion_norm < max_disp,
-            )
+        df["highly_variable"] = _in_bounds(
+            df["means"].to_numpy(), dispersion_norm, min_disp, max_disp, min_mean, max_mean
         )
-
-    df["highly_variable"] = gene_subset
     return df
 
 
 def _get_highly_variable_genes_batched(
     var_names_g: list | np.ndarray,
-    mean_g: torch.Tensor,
-    var_g: torch.Tensor,
     batch_mean_bg: torch.Tensor,
     batch_var_bg: torch.Tensor,
     batch_ids: list[str],
@@ -196,51 +224,45 @@ def _get_highly_variable_genes_batched(
 ) -> pd.DataFrame:
     """
     Batch-aware HVG selection (seurat flavor). Mirrors
-    ``scanpy.pp.highly_variable_genes(..., flavor='seurat', batch_key=...)``.
+    ``scanpy.pp.highly_variable_genes(..., flavor='seurat', batch_key=...)``: each batch's statistics are of the genes
+    detected in it (whose mean is not zero, as counts are not negative), and the genes that are not have statistics of
+    zero in it and are not highly variable in it.
     """
     n_batch = len(batch_ids)
     n_genes = len(var_names_g)
 
-    per_batch_disp_norm = np.zeros((n_batch, n_genes), dtype=np.float64)
+    # the statistics of each batch: (means, dispersions, dispersions_norm)
+    stats_sbg = np.zeros((3, n_batch, n_genes), dtype=np.float64)
     per_batch_hvg = np.zeros((n_batch, n_genes), dtype=bool)
 
     for b in range(n_batch):
-        df_b = _hvg_seurat_single_batch(batch_mean_bg[b], batch_var_bg[b], n_bins)
-        dn = df_b["dispersions_norm"].values.astype(np.float64)
-        per_batch_disp_norm[b] = np.nan_to_num(dn, nan=0.0)
-
+        detected_g = (batch_mean_bg[b] > 0).cpu().numpy()  # NaN (a batch without cells) is not detected
+        if not detected_g.any():
+            continue
+        detected_t = torch.as_tensor(detected_g, device=batch_mean_bg.device)
+        df_b = _hvg_seurat_single_batch(batch_mean_bg[b][detected_t], batch_var_bg[b][detected_t], n_bins)
+        for s, column in enumerate(("means", "dispersions", "dispersions_norm")):
+            stats_sbg[s, b, detected_g] = df_b[column].to_numpy()
+        dn = df_b["dispersions_norm"].to_numpy()
         if n_top_genes is not None:
-            dn_nonan = dn[~np.isnan(dn)]
-            if len(dn_nonan) == 0:
-                continue
-            n_select = min(n_top_genes, len(dn_nonan))
-            cut = np.sort(dn_nonan)[::-1][n_select - 1]
-            per_batch_hvg[b] = np.nan_to_num(dn) >= cut
+            per_batch_hvg[b, detected_g] = _top_genes(dn, n_top_genes)
         else:
-            means_b = df_b["means"].values
-            per_batch_hvg[b] = np.logical_and.reduce(
-                (
-                    means_b > min_mean,
-                    means_b < max_mean,
-                    dn > min_disp,
-                    dn < max_disp,
-                )
-            )
+            means_b = df_b["means"].to_numpy()
+            per_batch_hvg[b, detected_g] = _in_bounds(means_b, dn, min_disp, max_disp, min_mean, max_mean)
 
     highly_variable_nbatches = per_batch_hvg.sum(axis=0).astype(int)
-    dispersions_norm_mean = per_batch_disp_norm.mean(axis=0)
-
-    df_overall = _hvg_seurat_single_batch(mean_g, var_g, n_bins)
-    df_overall.index = var_names_g
 
     df_out = pd.DataFrame(index=var_names_g)
-    df_out["means"] = df_overall["means"].values
-    df_out["dispersions"] = df_overall["dispersions"].values
-    df_out["dispersions_norm"] = dispersions_norm_mean
+    # averages over the batches that skip NaN, as pandas' groupby mean in scanpy
+    df_out["means"] = _nan_skipping_mean(stats_sbg[0])
+    df_out["dispersions"] = _nan_skipping_mean(stats_sbg[1])
+    df_out["dispersions_norm"] = _nan_skipping_mean(stats_sbg[2])
     df_out["highly_variable_nbatches"] = highly_variable_nbatches
     df_out["highly_variable_intersection"] = highly_variable_nbatches == n_batch
 
     if n_top_genes is not None:
+        # sort genes by how often they are highly variable within each batch, and break ties with the normalized
+        # dispersion across batches
         orig_index = df_out.index.copy()
         df_out = df_out.sort_values(
             ["highly_variable_nbatches", "dispersions_norm"],
@@ -250,14 +272,9 @@ def _get_highly_variable_genes_batched(
         df_out["highly_variable"] = np.arange(len(df_out)) < n_top_genes
         df_out = df_out.loc[orig_index]
     else:
-        df_out["dispersions_norm"] = df_out["dispersions_norm"].fillna(0)
-        df_out["highly_variable"] = np.logical_and.reduce(
-            (
-                df_out["means"].values > min_mean,
-                df_out["means"].values < max_mean,
-                df_out["dispersions_norm"].values > min_disp,
-                df_out["dispersions_norm"].values < max_disp,
-            )
+        df_out["dispersions_norm"] = df_out["dispersions_norm"].fillna(0)  # similar to Seurat
+        df_out["highly_variable"] = _in_bounds(
+            df_out["means"].to_numpy(), df_out["dispersions_norm"].to_numpy(), min_disp, max_disp, min_mean, max_mean
         )
 
     return df_out

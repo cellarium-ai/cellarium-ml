@@ -4,6 +4,7 @@
 import time
 
 import numpy as np
+import pandas as pd
 import pytest
 import scanpy as sc
 import scipy.sparse
@@ -204,6 +205,70 @@ def test_hvg_batch_matches_scanpy(n_top_genes: int, adata_and_batch_column):
     assert our_df["highly_variable_nbatches"].between(0, n_batch).all()
     assert "highly_variable_intersection" in our_df.columns
     assert set(our_df[our_df.highly_variable_intersection].index).issubset(our_hvg)
+
+
+def _synthetic_log1p_adata(batch_sizes: tuple[int, ...] = (60, 100, 40), n_genes: int = 200):
+    """
+    Normalized, log1p-transformed counts in batches, with genes that some batches do not detect, genes detected in
+    a single cell of a batch, and genes of zero variance (whose normalized dispersion is NaN).
+    """
+    import anndata as ad
+
+    rng = np.random.default_rng(0)
+    n_cells = sum(batch_sizes)
+    batch = np.repeat([f"b{i}" for i in range(len(batch_sizes))], batch_sizes)
+    rate_g = rng.lognormal(mean=-0.5, sigma=1.5, size=n_genes)
+    counts = rng.negative_binomial(n=2, p=2 / (2 + rate_g), size=(n_cells, n_genes)).astype(np.float32)
+    counts[batch == "b0", :20] = 0  # not detected in b0
+    counts[batch == "b1", 10:30] = 0  # not detected in b1 (and genes 10-19 in neither)
+    counts[:, 30:35] = 0
+    counts[batch == "b2", 30:35] = 1  # constant in b2, and not detected elsewhere
+    counts[:, 35] = 0
+    counts[np.flatnonzero(batch == "b1")[0], 35] = 4  # detected in one cell of b1
+    adata = ad.AnnData(counts, obs={"batch": pd.Categorical(batch)})
+    adata.var_names = [f"g{i}" for i in range(n_genes)]
+    sc.pp.normalize_total(adata)
+    sc.pp.log1p(adata)
+    return adata
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("n_top_genes", [None, 30, 120])
+def test_hvg_seurat_matches_scanpy_exactly(batched: bool, n_top_genes: int | None):
+    """
+    The ``seurat`` flavor gives scanpy's genes and statistics: with batches, of the genes detected in each batch (and
+    with the averages over batches that scanpy reports), and never a gene whose normalized dispersion is NaN (which
+    many top genes, here 120 of 200, would otherwise take).
+    """
+    adata = _synthetic_log1p_adata()
+    x_counts = np.expm1(adata.X.astype(np.float64))
+    mean_np, var_np = _mean_var_ddof1(x_counts)
+    kwargs = {}
+    if batched:
+        batches = list(adata.obs["batch"].cat.categories)
+        moments = [_mean_var_ddof1(x_counts[(adata.obs["batch"] == b).to_numpy()]) for b in batches]
+        kwargs = dict(
+            batch_mean_bg=torch.tensor(np.stack([m for m, _ in moments])),
+            batch_var_bg=torch.tensor(np.stack([v for _, v in moments])),
+            batch_ids=batches,
+        )
+    our_df = seurat_compute_highly_variable_genes(
+        list(adata.var_names), torch.tensor(mean_np), torch.tensor(var_np), n_top_genes=n_top_genes, **kwargs
+    )
+    sc_df = sc.pp.highly_variable_genes(
+        adata, flavor="seurat", n_top_genes=n_top_genes, batch_key="batch" if batched else None, inplace=False
+    )
+    sc_df = sc_df.loc[adata.var_names]  # with batches and cutoffs, scanpy's rows are sorted by name
+
+    assert our_df["highly_variable"].to_numpy().tolist() == sc_df["highly_variable"].to_numpy().tolist()
+    # (scanpy takes the expm1 of the float32 values, so the statistics agree to about float32 precision)
+    for column in ("means", "dispersions", "dispersions_norm"):
+        np.testing.assert_allclose(
+            our_df[column].to_numpy(dtype=float), sc_df[column].to_numpy(dtype=float), rtol=1e-5, atol=1e-6
+        )
+    if batched:
+        np.testing.assert_array_equal(our_df["highly_variable_nbatches"], sc_df["highly_variable_nbatches"])
+        np.testing.assert_array_equal(our_df["highly_variable_intersection"], sc_df["highly_variable_intersection"])
 
 
 def test_hvg_batch_partial_args_raises():
