@@ -702,9 +702,9 @@ def test_kl_schedule_continues_from_pretrained_checkpoint(tmp_path: Path):
         data=rng.poisson(lam=2.0, size=(n, N_GENES)), batch_index_n=rng.integers(0, 3, size=n), var_names=VAR_NAMES
     )
     loader = torch.utils.data.DataLoader(dataset, collate_fn=collate_fn, batch_size=batch_size)
-    scvi = SingleCellVariationalInference(
-        **{**make_model_kwargs(n_batch=3), "kl_warmup_epochs": None, "kl_warmup_steps": warmup_steps}
-    )
+    model_kwargs = make_model_kwargs(n_batch=3)
+    model_kwargs.update(kl_warmup_epochs=None, kl_warmup_steps=warmup_steps)
+    scvi = SingleCellVariationalInference(**model_kwargs)
     module = CellariumModule(model=scvi, optim_fn=torch.optim.Adam, optim_kwargs={"lr": 1e-3})
     trainer = pl.Trainer(accelerator="cpu", devices=1, max_steps=5, enable_checkpointing=False, logger=False)
     trainer.fit(module, train_dataloaders=loader)

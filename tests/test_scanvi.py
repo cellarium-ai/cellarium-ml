@@ -252,9 +252,9 @@ def test_ontology_loss_structure():
     assert isinstance(ce, torch.Tensor)
     assert isinstance(kl_c, torch.Tensor)
 
-    frontier_mask = np.isin(labels, ["CD4", "CD8", "B", "Mono"])
-    coarse_mask = labels == "T"
-    unlabeled_mask = labels == "unknown"
+    frontier_mask = torch.as_tensor(np.isin(labels, ["CD4", "CD8", "B", "Mono"]))
+    coarse_mask = torch.as_tensor(labels == "T")
+    unlabeled_mask = torch.as_tensor(labels == "unknown")
 
     # frontier (known) labels: kl_c == 0 (restricted kl_c over a singleton set)
     assert torch.allclose(kl_c[frontier_mask], torch.zeros(int(frontier_mask.sum())), atol=1e-5)

@@ -44,6 +44,7 @@ from torch import nn
 from cellarium.ml import CellariumModule, CellariumPipeline
 from cellarium.ml.api._datamodule_context import batch_index_field, group_index_field, temporary_batch_keys
 from cellarium.ml.api._features import resolve_qc_feature_sets
+from cellarium.ml.api._groups import BatchGroups, BatchKey
 from cellarium.ml.api._view_collections import available_memory_bytes
 from cellarium.ml.api.cellariumdata import CellariumData, TrainedModule, fit_and_register, full_coverage_training
 from cellarium.ml.api.utils import resolve_device
@@ -57,14 +58,46 @@ _DEFAULT_TARGET_COUNT = 10_000
 _DEFAULT_EPS = 1e-6
 
 
-def _batch_keys(batch_key: str | None) -> dict[str, AnnDataField]:
+def _check_batch_groups(batch_key: BatchKey, batch_groups: BatchGroups) -> None:
+    if isinstance(batch_key, tuple) != (batch_groups is not None):
+        raise ValueError("batch_groups go with a batch_key that is a tuple of obs columns, and it needs them.")
+
+
+def _batch_keys(batch_key: BatchKey, batch_groups: BatchGroups = None) -> dict[str, AnnDataField]:
+    """
+    The field ``batch_index_n`` of the batches: the codes of the categorical ``obs`` column ``batch_key``, or for a
+    tuple of columns the position of each cell's combination of values in ``batch_groups`` (see
+    :func:`~cellarium.ml.api._datamodule_context.group_index_field`); none without a ``batch_key``.
+    """
     if batch_key is None:
         return {}
+    if isinstance(batch_key, tuple):
+        assert batch_groups is not None
+        return {"batch_index_n": group_index_field(batch_key, batch_groups)}
     return {"batch_index_n": batch_index_field(batch_key)}
 
 
-def _n_batch(cdata: CellariumData, batch_key: str | None) -> int:
+def _n_batch(cdata: CellariumData, batch_key: BatchKey, batch_groups: BatchGroups = None) -> int:
+    """The number of batches: with ``batch_groups``, one more than the groups, for the cells in none of them."""
+    if batch_groups is not None:
+        return len(batch_groups) + 1
+    assert not isinstance(batch_key, tuple)
     return 1 if batch_key is None else cdata.datamodule.obs_key_nunique(batch_key)
+
+
+def _batches_key(batch_key: BatchKey) -> str | None:
+    """The part of a module's key that names its batches, for example ``"by_donor"`` or ``"grouped_by_a+b"``."""
+    if isinstance(batch_key, tuple):
+        return "grouped_by_" + "+".join(batch_key)
+    return None if batch_key is None else f"by_{batch_key}"
+
+
+def _batches_fingerprint(batch_key: BatchKey, batch_groups: BatchGroups) -> str:
+    """The part of a fingerprint that describes the batches, for example ``" by donor"``."""
+    if isinstance(batch_key, tuple):
+        assert batch_groups is not None
+        return f" by {' x '.join(batch_key)} ({len(batch_groups)} groups)"
+    return "" if batch_key is None else f" by {batch_key}"
 
 
 def _names_digest(names: tuple[str, ...]) -> str:
@@ -108,16 +141,15 @@ class OnePassRecipe:
     target_count: int = _DEFAULT_TARGET_COUNT
     eps: float = _DEFAULT_EPS
     log1p: bool = False
-    batch_key: str | tuple[str, ...] | None = None
+    batch_key: BatchKey = None
     normalize_total: bool = True
     features: tuple[str, ...] | None = None
-    batch_groups: tuple[tuple[str, ...], ...] | None = None
+    batch_groups: BatchGroups = None
     variance: bool = True
     computed_features: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
-        if isinstance(self.batch_key, tuple) != (self.batch_groups is not None):
-            raise ValueError("batch_groups go with a batch_key that is a tuple of obs columns, and it needs them.")
+        _check_batch_groups(self.batch_key, self.batch_groups)
 
     def cpu_transforms(self) -> list[nn.Module]:
         """
@@ -151,17 +183,11 @@ class OnePassRecipe:
 
     def batch_keys(self) -> dict[str, AnnDataField]:
         """The data fields beyond ``cdata.datamodule.batch_keys`` that the module needs in order to run."""
-        if isinstance(self.batch_key, tuple):
-            assert self.batch_groups is not None
-            return {"batch_index_n": group_index_field(self.batch_key, self.batch_groups)}
-        return _batch_keys(self.batch_key)
+        return _batch_keys(self.batch_key, self.batch_groups)
 
     def n_batch(self, cdata: CellariumData) -> int:
         """The number of batches (with that of the cells in none of the ``batch_groups``)."""
-        if self.batch_groups is not None:
-            return len(self.batch_groups) + 1
-        assert not isinstance(self.batch_key, tuple)
-        return _n_batch(cdata, self.batch_key)
+        return _n_batch(cdata, self.batch_key, self.batch_groups)
 
     def var_names_g(self, cdata: CellariumData) -> np.ndarray:
         """The features whose statistics are computed."""
@@ -235,13 +261,7 @@ class OnePassRecipe:
             steps.append("log1p")
         if not self.variance:
             steps.append("sums")
-        batches = ""
-        if isinstance(self.batch_key, tuple):
-            assert self.batch_groups is not None
-            batches = f" by {' x '.join(self.batch_key)} ({len(self.batch_groups)} groups)"
-        elif self.batch_key is not None:
-            batches = f" by {self.batch_key}"
-        return " > ".join(steps) + batches
+        return " > ".join(steps) + _batches_fingerprint(self.batch_key, self.batch_groups)
 
     def key(self) -> str:
         """
@@ -267,10 +287,9 @@ class OnePassRecipe:
             parts.append(f"features{_names_digest(self.computed_features)}")
         if not self.variance:
             parts.append("sums")
-        if isinstance(self.batch_key, tuple):
-            parts.append("grouped_by_" + "+".join(self.batch_key))
-        elif self.batch_key is not None:
-            parts.append(f"by_{self.batch_key}")
+        batches = _batches_key(self.batch_key)
+        if batches is not None:
+            parts.append(batches)
         return "_".join(parts)
 
 
@@ -305,19 +324,26 @@ class QCRecipe:
         feature_types: The type of each kind of feature that is not a gene, with the names of its features.
         feature_sets: The sets of genes whose fraction of each cell's gene count is computed, with their genes.
         guides: The CRISPR guide features.
-        batch_key: The ``obs`` column of the batches, for the number of batches in which each feature is detected.
+        batch_key: The ``obs`` column of the batches, for the number of batches in which each feature is detected, or
+            a tuple of columns whose combinations of values ``batch_groups`` make the batches (as in
+            :class:`OnePassRecipe`).
         var_only: The per-feature metrics only, which do not depend on the feature types, sets and guides (those
             fields are not used).
+        batch_groups: The batches of a ``batch_key`` that is a tuple of columns.
     """
 
     feature_types: tuple[tuple[str, tuple[str, ...]], ...] = ()
     feature_sets: tuple[tuple[str, tuple[str, ...]], ...] = ()
     guides: tuple[str, ...] = ()
-    batch_key: str | None = None
+    batch_key: BatchKey = None
     var_only: bool = False
+    batch_groups: BatchGroups = None
+
+    def __post_init__(self) -> None:
+        _check_batch_groups(self.batch_key, self.batch_groups)
 
     @classmethod
-    def of(cls, cdata: CellariumData, batch_key: str | None = None) -> "QCRecipe":
+    def of(cls, cdata: CellariumData, batch_key: BatchKey = None, batch_groups: BatchGroups = None) -> "QCRecipe":
         """The QC metrics of ``cdata``, with its feature types and :attr:`CellariumData.qc_feature_sets`."""
         names = cdata.var.index.astype(str)
         types = cdata.feature_types.types_of(cdata.var)
@@ -329,7 +355,13 @@ class QCRecipe:
             )
         guides = tuple(names[cdata.feature_types.guide_mask(cdata.var)])
         feature_sets = tuple(resolve_qc_feature_sets(cdata).items())
-        return cls(feature_types=feature_types, feature_sets=feature_sets, guides=guides, batch_key=batch_key)
+        return cls(
+            feature_types=feature_types,
+            feature_sets=feature_sets,
+            guides=guides,
+            batch_key=batch_key,
+            batch_groups=batch_groups,
+        )
 
     def onepass_transforms(self) -> list[nn.Module]:
         """None: the metrics are of the raw counts."""
@@ -337,7 +369,7 @@ class QCRecipe:
 
     def batch_keys(self) -> dict[str, AnnDataField]:
         """The data fields beyond ``cdata.datamodule.batch_keys`` that the module needs in order to run."""
-        return _batch_keys(self.batch_key)
+        return _batch_keys(self.batch_key, self.batch_groups)
 
     def build_model(
         self, cdata: CellariumData, accumulator_dtype: Literal["float32", "float64"] = "float64"
@@ -346,7 +378,7 @@ class QCRecipe:
         if self.var_only:
             return QCMetrics(
                 var_names_g=var_names_g,
-                n_batch=_n_batch(cdata, self.batch_key),
+                n_batch=_n_batch(cdata, self.batch_key, self.batch_groups),
                 n_obs=None,
                 accumulator_dtype=accumulator_dtype,
             )
@@ -363,7 +395,7 @@ class QCRecipe:
             feature_types_g=types_g if self.feature_types else None,
             feature_sets={name: list(members) for name, members in self.feature_sets},
             guide_mask_g=names.isin(self.guides) if self.guides else None,
-            n_batch=_n_batch(cdata, self.batch_key),
+            n_batch=_n_batch(cdata, self.batch_key, self.batch_groups),
             n_obs=cdata.n_obs,
             accumulator_dtype=accumulator_dtype,
         )
@@ -378,7 +410,9 @@ class QCRecipe:
         The metrics of the same features and sets serve, those of batches also serve a recipe without them. Any
         metrics (of the batches, if any) serve the per-feature metrics of ``var_only``, which serve nothing else.
         """
-        if not isinstance(other, QCRecipe) or (self.batch_key is not None and other.batch_key != self.batch_key):
+        if not isinstance(other, QCRecipe):
+            return False
+        if self.batch_key is not None and (other.batch_key, other.batch_groups) != (self.batch_key, self.batch_groups):
             return False
         if self.var_only:
             return True
@@ -392,7 +426,7 @@ class QCRecipe:
 
     def fingerprint(self) -> str:
         """A short description of the metrics, for the record of what was computed."""
-        batches = f" by {self.batch_key}" if self.batch_key else ""
+        batches = _batches_fingerprint(self.batch_key, self.batch_groups)
         if self.var_only:
             return "qc_metrics of the features" + batches
         sets = ", ".join(f"{name} ({len(members)} genes)" for name, members in self.feature_sets)
@@ -400,8 +434,8 @@ class QCRecipe:
 
     def key(self) -> str:
         """The key of the fitted module in ``cdata.trained_modules``."""
-        batches = "" if self.batch_key is None else f"_by_{self.batch_key}"
-        return "qc_metrics" + ("_var" if self.var_only else "") + batches
+        batches = _batches_key(self.batch_key)
+        return "qc_metrics" + ("_var" if self.var_only else "") + ("" if batches is None else f"_{batches}")
 
 
 QC_PER_FEATURE = QCRecipe(var_only=True)  # the QC metrics that a pass that fits a OnePassRecipe fits too
@@ -422,19 +456,26 @@ class SeuratV3Recipe:
     """
     A :class:`~cellarium.ml.models.HVGSeuratV3` over the counts of all features, per ``batch_key`` if it is given,
     which selects among the features ``genes_included`` (all of them if ``None``). Its first epoch, the mean and
-    variance of the raw counts, is the :meth:`onepass_recipe`.
+    variance of the raw counts, is the :meth:`onepass_recipe`. ``batch_key`` can also be a tuple of ``obs`` columns,
+    whose combinations of values ``batch_groups`` make the batches (as in :class:`OnePassRecipe`); the cells in none
+    of them are in one more batch, which the model leaves out if it has too few cells (it has none when the groups are
+    all the combinations that the cells have).
     """
 
-    batch_key: str | None = None
+    batch_key: BatchKey = None
     genes_included: tuple[str, ...] | None = None
+    batch_groups: BatchGroups = None
+
+    def __post_init__(self) -> None:
+        _check_batch_groups(self.batch_key, self.batch_groups)
 
     def batch_keys(self) -> dict[str, AnnDataField]:
         """The data fields beyond ``cdata.datamodule.batch_keys`` that the module needs in order to run."""
-        return _batch_keys(self.batch_key)
+        return _batch_keys(self.batch_key, self.batch_groups)
 
     def onepass_recipe(self) -> OnePassRecipe:
         """The statistics that take the place of the first epoch of the model."""
-        return OnePassRecipe(normalize_total=False, batch_key=self.batch_key)
+        return OnePassRecipe(normalize_total=False, batch_key=self.batch_key, batch_groups=self.batch_groups)
 
     def build_module(
         self,
@@ -454,7 +495,7 @@ class SeuratV3Recipe:
                 var_names_g=cdata.datamodule.var_names_g,
                 n_top_genes=n_top_genes,
                 use_batch_key=self.batch_key is not None,
-                n_batch=_n_batch(cdata, self.batch_key),
+                n_batch=_n_batch(cdata, self.batch_key, self.batch_groups),
                 output_path=None,
                 accumulator_dtype=accumulator_dtype,
                 onepass=onepass,
@@ -469,12 +510,13 @@ class SeuratV3Recipe:
     def fingerprint(self) -> str:
         """A short description of the statistics, for the record of what was computed."""
         genes = "" if self.genes_included is None else f" of {len(self.genes_included)} genes"
-        return "hvg_seurat_v3" + genes + ("" if self.batch_key is None else f" by {self.batch_key}")
+        return "hvg_seurat_v3" + genes + _batches_fingerprint(self.batch_key, self.batch_groups)
 
     def key(self) -> str:
         """The key of the fitted module in ``cdata.trained_modules`` (with a digest of the genes, if not all)."""
         genes = "" if self.genes_included is None else f"_genes{_names_digest(self.genes_included)}"
-        return "hvg_seurat_v3" + genes + ("" if self.batch_key is None else f"_by_{self.batch_key}")
+        batches = _batches_key(self.batch_key)
+        return "hvg_seurat_v3" + genes + ("" if batches is None else f"_{batches}")
 
 
 Recipe = OnePassRecipe | SeuratV3Recipe | QCRecipe
@@ -620,16 +662,19 @@ def _fit(
         return fit_and_register(cdata, trainer, module, key, config=config, batch_keys=batch_keys)
 
 
-def store_qc_results(cdata: CellariumData, model: QCMetrics, batch_key: str | None) -> None:
+def store_qc_results(cdata: CellariumData, model: QCMetrics, batch_key: BatchKey) -> None:
     """
     Put the metrics of a fitted :class:`~cellarium.ml.models.QCMetrics` of ``cdata`` in ``cdata``: the per-feature
-    metrics in ``var_computed`` (with ``n_batches_nonzero_by_<batch_key>`` if it has batches) and the per-cell metrics
-    (if it has them) in ``obs_computed``, which then no longer stay in the model.
+    metrics in ``var_computed`` (with ``n_batches_nonzero_by_<batch_key>`` if it has batches, the columns of a tuple
+    joined by ``+``) and the per-cell metrics (if it has them) in ``obs_computed``, which then no longer stay in the
+    model. (The extra batch of a tuple of columns, of the cells in none of its groups, has no cells, so it is not
+    counted.)
     """
     for column, values in model.feature_metrics().items():
         cdata.var_computed[str(column)] = values.to_numpy()
     if batch_key is not None and model.n_batch > 1:
-        cdata.var_computed[f"n_batches_nonzero_by_{batch_key}"] = model.n_batches_nonzero()
+        batches = "+".join(batch_key) if isinstance(batch_key, tuple) else batch_key
+        cdata.var_computed[f"n_batches_nonzero_by_{batches}"] = model.n_batches_nonzero()
     if model.cell_metrics is None:
         return
     for name, values in model.cell_metrics.items():
