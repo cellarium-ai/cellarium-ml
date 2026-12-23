@@ -452,10 +452,25 @@ def compute_n_targets(data: CellariumAnnDataDataModule) -> int:
     Returns:
         The number of target columns.
     """
-    field = data.batch_keys["y_nk"]
+    return _n_columns(data, "y_nk")
+
+
+def compute_n_log_covariates(data: CellariumAnnDataDataModule) -> int:
+    """The number of columns of the ``log_covariates_nc`` batch key, or 0 without it (see :func:`compute_n_targets`)."""
+    return _n_columns(data, "log_covariates_nc") if "log_covariates_nc" in data.batch_keys else 0
+
+
+def compute_n_covariates(data: CellariumAnnDataDataModule) -> int:
+    """The number of columns of the ``covariates_nc`` batch key, or 0 without it (see :func:`compute_n_targets`)."""
+    return _n_columns(data, "covariates_nc") if "covariates_nc" in data.batch_keys else 0
+
+
+def _n_columns(data: CellariumAnnDataDataModule, key: str) -> int:
+    """The number of columns of the batch key ``key``, read from the first cell: 1 for a single column."""
+    field = data.batch_keys[key]
     assert isinstance(field, AnnDataField)
-    y = field(data.dadc[0])
-    return 1 if y.ndim == 1 else y.shape[1]
+    value = field(data.dadc[0])
+    return 1 if value.ndim == 1 else value.shape[1]
 
 
 def compute_batch_index_n_categories(data: CellariumAnnDataDataModule) -> int:
@@ -1033,6 +1048,61 @@ def logistic_regression(args: ArgsType = None) -> None:
             LinkArguments("data", "model.model.init_args.n_obs", compute_n_obs),
             LinkArguments("data", "model.model.init_args.y_categories", compute_y_categories),
         ],
+    )
+    cli(args=args)
+
+
+@register_model
+def negative_binomial_regression(args: ArgsType = None) -> None:
+    r"""
+    CLI to run the :class:`cellarium.ml.models.NegativeBinomialRegression` model.
+
+    Fits a negative binomial regression of each gene's raw counts on the cells' batch and covariates, one epoch per
+    iteration, and stops by itself once every gene has converged (so ``max_epochs`` is unlimited by default). The
+    covariates are ``obs`` columns: ``log_covariates_nc`` enter the model logged (e.g. the total UMI count), and
+    ``covariates_nc`` as they are. ``var_names_g``, ``n_batch``, ``n_log_covariates`` and ``n_covariates`` are
+    derived from the data configuration.
+
+    Example run::
+
+        cellarium-ml negative_binomial_regression fit \
+            --data.filenames "gs://dsp-cellarium-cas-public/test-data/test_{0..3}.h5ad" \
+            --data.shard_size 100 \
+            --data.max_cache_size 2 \
+            --data.batch_keys.x_ng.attr X \
+            --data.batch_keys.x_ng.convert_fn cellarium.ml.utilities.data.densify \
+            --data.batch_keys.var_names_g.attr var_names \
+            --data.batch_keys.batch_index_n.attr obs \
+            --data.batch_keys.batch_index_n.key batch \
+            --data.batch_keys.batch_index_n.convert_fn cellarium.ml.utilities.data.categories_to_codes \
+            --data.batch_keys.log_covariates_nc.attr obs \
+            --data.batch_keys.log_covariates_nc.key total_mrna_umis \
+            --data.batch_size 512 \
+            --trainer.accelerator cpu \
+            --trainer.devices 1
+
+    Args:
+        args: Arguments to parse. If ``None`` the arguments are taken from ``sys.argv``.
+    """
+    cli = lightning_cli_factory(
+        "cellarium.ml.models.NegativeBinomialRegression",
+        link_arguments=[
+            LinkArguments(
+                ("model.cpu_transforms", "model.transforms", "data"),
+                "model.model.init_args.var_names_g",
+                compute_var_names_g,
+            ),
+            LinkArguments("data", "model.model.init_args.n_batch", compute_batch_index_n_categories),
+            LinkArguments("data", "model.model.init_args.n_log_covariates", compute_n_log_covariates),
+            LinkArguments("data", "model.model.init_args.n_covariates", compute_n_covariates),
+        ],
+        trainer_defaults={
+            "max_epochs": -1,  # the model stops by itself, after at most its own max_epochs
+            "strategy": {
+                "class_path": "lightning.pytorch.strategies.DDPStrategy",
+                "dict_kwargs": {"broadcast_buffers": False},
+            },
+        },
     )
     cli(args=args)
 

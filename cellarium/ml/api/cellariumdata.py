@@ -33,7 +33,7 @@ from cellarium.ml import CellariumAnnDataDataModule, CellariumModule
 from cellarium.ml.api import _sampling
 from cellarium.ml.api._cell_ids import CELL_ID_COLUMN
 from cellarium.ml.api._cell_order import warn_if_cells_are_grouped
-from cellarium.ml.api._datamodule_context import temporary_batch_keys
+from cellarium.ml.api._datamodule_context import CellValuesField, temporary_batch_keys
 from cellarium.ml.api._features import FeatureTypes, QCFeatureSets, detect_qc_feature_sets
 from cellarium.ml.api._obsm_storage import RowSubset, subset_rows
 from cellarium.ml.api._rebatch import ShardChunkDataModule, ShardChunkDataset, make_loader
@@ -1203,10 +1203,16 @@ def _clone_datamodule(
 
 class _PositionedMixin:
     """
-    Adds the positions of the cells of each item to it, as ``"row_indices_n"``: the datasets of
-    :meth:`CellariumData.predict_batches` (the positions are in the collection that they read, which is the order of
-    the cells of the data).
+    Adds the positions of the cells of each item to it, as ``"row_indices_n"``, and the rows of those cells of each
+    :class:`~cellarium.ml.api._datamodule_context.CellValuesField` of ``batch_keys``: the datasets of
+    :meth:`CellariumData.predict_batches` and :func:`full_coverage_training` (the positions are in the collection that
+    they read, which is the order of the cells of the data).
     """
+
+    def __init__(self, *args: Any, batch_keys: dict[str, Any], **kwargs: Any) -> None:
+        self.cell_values = {name: f for name, f in batch_keys.items() if isinstance(f, CellValuesField)}
+        others = {name: f for name, f in batch_keys.items() if name not in self.cell_values}
+        super().__init__(*args, batch_keys=others, **kwargs)  # type: ignore[call-arg]
 
     def __getitem__(self, idx: Any) -> Any:
         data = super().__getitem__(idx)  # type: ignore[misc]
@@ -1215,6 +1221,8 @@ class _PositionedMixin:
         else:
             positions = np.atleast_1d(np.asarray(idx, dtype=np.int64))
         data["row_indices_n"] = positions
+        for name, batch_field in self.cell_values.items():
+            data[name] = batch_field.at(positions)
         return data
 
 
@@ -2127,23 +2135,7 @@ class CellariumData:
             raise ValueError("Group the cells by at least one column.")
         if len(set(names)) != len(names):
             raise ValueError(f"The columns to group by are repeated: {names}.")
-        obs_columns = set(self.obs.columns)
-        self.obs.localize([name for name in names if name in obs_columns])  # in one pass, not one for each column
-        columns = []
-        for name in names:
-            if name in obs_columns and name in self.obs_computed:
-                raise ValueError(f"'{name}' is both an obs column and an obs_computed entry, so it is ambiguous.")
-            if name in obs_columns:
-                values = self.obs[name]
-            elif name in self.obs_computed:
-                values = _per_cell_series(self.obs_computed[name], self.n_obs, f"obs_computed['{name}']")
-            else:
-                raise KeyError(
-                    f"'{name}' is neither an obs column nor an obs_computed entry. obs columns: {sorted(obs_columns)}; "
-                    f"obs_computed: {list(self.obs_computed)}."
-                )
-            columns.append(_sampling.column_codes(values))
-            del values
+        columns = [_sampling.column_codes(values) for values in self._cell_columns(names)]
         positions = np.arange(self.n_obs, dtype=np.int64)
         if dropna:
             present = np.logical_and.reduce([codes >= 0 for codes, _ in columns])
@@ -2151,6 +2143,30 @@ class CellariumData:
                 positions = positions[present]
                 columns = [(codes[present], labels) for codes, labels in columns]
         return names, columns, positions
+
+    def _cell_columns(self, names: Sequence[str]) -> Iterator[pd.Series]:
+        """
+        The ``obs`` columns or ``obs_computed`` entries ``names``, one value per cell, one at a time (so that a caller
+        that reduces each one holds a single column).
+
+        Raises:
+            KeyError: If a name is neither an ``obs`` column nor an ``obs_computed`` entry.
+            ValueError: If a name is both, and so is ambiguous.
+        """
+        obs_columns = set(self.obs.columns)
+        self.obs.localize([name for name in names if name in obs_columns])  # in one pass, not one for each column
+        for name in names:
+            if name in obs_columns and name in self.obs_computed:
+                raise ValueError(f"'{name}' is both an obs column and an obs_computed entry, so it is ambiguous.")
+            if name in obs_columns:
+                yield self.obs[name]
+            elif name in self.obs_computed:
+                yield _per_cell_series(self.obs_computed[name], self.n_obs, f"obs_computed['{name}']")
+            else:
+                raise KeyError(
+                    f"'{name}' is neither an obs column nor an obs_computed entry. obs columns: {sorted(obs_columns)}; "
+                    f"obs_computed: {list(self.obs_computed)}."
+                )
 
     @property
     def cell_ids(self) -> pd.Index:

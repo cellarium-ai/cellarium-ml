@@ -7,10 +7,11 @@ Context managers for temporarily mutating a :class:`CellariumAnnDataDataModule`,
 restrict validation/train-val splits for the duration of a single training run.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
@@ -20,6 +21,9 @@ from cellarium.ml.api._view_collections import unwrap_collection
 from cellarium.ml.data import DistributedAnnDataCollection
 from cellarium.ml.utilities.core import train_val_split
 from cellarium.ml.utilities.data import AnnDataField, batch_categories_to_codes
+
+if TYPE_CHECKING:
+    from cellarium.ml.api.cellariumdata import CellariumData
 
 
 def check_batch_key(datamodule: CellariumAnnDataDataModule, batch_key: str, arg_name: str = "batch_key") -> None:
@@ -81,10 +85,56 @@ def group_index_field(keys: tuple[str, ...], groups: tuple[tuple[str, ...], ...]
     return AnnDataField(attr="obs", key=list(keys), convert_fn=GroupCodes(keys=keys, groups=groups))
 
 
+@dataclass(frozen=True, eq=False)
+class CellValuesField:
+    """
+    A batch field of values held in memory, one row per cell of the data, such as ``obs_computed`` entries, which are
+    not in the files of the cells. It is read by the position of each cell, so only the datasets that know the
+    positions of the cells they read put it into the batch: those of
+    :func:`~cellarium.ml.api.cellariumdata.full_coverage_training` and :meth:`CellariumData.predict_batches`.
+
+    Args:
+        names: The names of the columns of ``values``.
+        values: ``(n_cells, len(names))``, in the order of the cells of the data.
+    """
+
+    names: tuple[str, ...]
+    values: np.ndarray = field(repr=False)
+
+    def at(self, positions: np.ndarray) -> np.ndarray:
+        """The rows of the cells at ``positions``."""
+        return self.values[positions]
+
+    def __call__(self, adata: Any) -> np.ndarray:
+        raise RuntimeError(
+            f"The values {list(self.names)} are read by the positions of the cells, which only the passes that read "
+            "every cell (full_coverage_training) and predict_batches know."
+        )
+
+
+def cell_values_field(cdata: "CellariumData", names: Sequence[str]) -> CellValuesField:
+    """
+    The numeric ``obs`` columns or ``obs_computed`` entries ``names`` of the cells of ``cdata``, as a
+    :class:`CellValuesField` of float64 values (a missing value is ``NaN``). A name that is both an ``obs`` column and an
+    ``obs_computed`` entry is an error, as in :meth:`CellariumData.groupby`.
+
+    Raises:
+        KeyError: If a name is neither an ``obs`` column nor an ``obs_computed`` entry.
+        ValueError: If a name is ambiguous, or its values are not numeric.
+    """
+    names = tuple(names)
+    columns = []
+    for name, values in zip(names, cdata._cell_columns(names)):
+        if not (pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values)):
+            raise ValueError(f"'{name}' must be numeric, but its dtype is {values.dtype}.")
+        columns.append(values.to_numpy(dtype=np.float64, na_value=np.nan))
+    return CellValuesField(names=names, values=np.stack(columns, axis=1) if columns else np.zeros((cdata.n_obs, 0)))
+
+
 @contextmanager
 def temporary_batch_keys(
     datamodule: CellariumAnnDataDataModule,
-    extra_batch_keys: dict[str, AnnDataField],
+    extra_batch_keys: dict[str, AnnDataField | CellValuesField],
 ) -> Iterator[None]:
     """
     Temporarily merge ``extra_batch_keys`` into ``datamodule.batch_keys`` for the duration of the
@@ -108,10 +158,10 @@ def temporary_batch_keys(
         original_schema_obs_columns_to_validate = h5ad_dadc.schema.obs_columns_to_validate
 
     obs_columns_to_validate: list[str] = []
-    for field in extra_batch_keys.values():
-        if field.attr != "obs" or field.key is None:
+    for batch_field in extra_batch_keys.values():
+        if not isinstance(batch_field, AnnDataField) or batch_field.attr != "obs" or batch_field.key is None:
             continue
-        keys = field.key if isinstance(field.key, list) else [field.key]
+        keys = batch_field.key if isinstance(batch_field.key, list) else [batch_field.key]
         for key in keys:
             if key not in obs_columns_to_validate:
                 obs_columns_to_validate.append(key)
