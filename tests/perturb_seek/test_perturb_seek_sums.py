@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from cellarium.ml.models import NegativeBinomialRegression, PerturbSeekSums
-from tests.perturb_seek.common import N_GROUP, VAR_NAMES_G, design_of, fit, train
+from tests.perturb_seek.common import N_GROUP, VAR_NAMES_G, fit, residuals_of, train
 
 N_BATCH, N_LOG_COVARIATES, N_COVARIATES = 3, 2, 1
 # guides 0 and 1 are tested, in rows 1 and 0; guides 1 and 2 share reference row 0, guide 3 has row 1
@@ -17,10 +17,7 @@ REFERENCE_ROW_K = np.array([-1, 0, 0, 1])
 
 def oracle(data: dict, fit_model: NegativeBinomialRegression) -> dict[str, np.ndarray]:
     """The sums, from dense float64 residuals of every cell."""
-    beta, theta = fit_model.beta_gd.numpy(), fit_model.theta_g.numpy()
-    y = data["x_ng"].astype(np.float64)
-    mu = np.exp(design_of(data, N_BATCH) @ beta.T)
-    a = (y - mu) / (1 + mu / theta)
+    y, mu, a = residuals_of(data, fit_model)
     tested, reference = (np.append(rows, -1)[data["group_index_n"]] for rows in (TESTED_ROW_K, REFERENCE_ROW_K))
     h = data["batch_index_n"]
     values = {"a": a, "a2": a**2, "a3": a**3, "nonzero": y > 0, "y": y, "mu": mu, "y2": y**2, "y_mu": y * mu}

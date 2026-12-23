@@ -75,6 +75,13 @@ def design_of(data: dict, n_batch: int) -> np.ndarray:
     )
 
 
+def residuals_of(data: dict, fit_model: NegativeBinomialRegression) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The counts, means and score residuals of every cell of simulated ``data`` under ``fit_model``, in float64."""
+    y = data["x_ng"].astype(np.float64)
+    mu = np.exp(design_of(data, fit_model.n_batch) @ fit_model.beta_gd.numpy().T)
+    return y, mu, (y - mu) / (1 + mu / fit_model.theta_g.numpy())
+
+
 def train(model: CellariumModel, data: dict, devices: int = 1, **trainer_kwargs) -> pl.Trainer:
     """Train ``model`` on the cells of ``data`` (50 to a batch) with Lightning, on CPU devices."""
     loader = torch.utils.data.DataLoader(RowDataset(VAR_NAMES_G, **data), batch_size=50, collate_fn=collate_fn)

@@ -28,6 +28,7 @@ from cellarium.ml.utilities.perturb_seek.tier1 import (
     skew_normal_log10_p,
     tier1_statistics,
 )
+from cellarium.ml.utilities.perturb_seek.tier2 import saddlepoint_tilt, tier2_log10_p
 
 __all__ = [
     "MAX_SKEW",
@@ -39,6 +40,7 @@ __all__ = [
     "nb_mean",
     "pass_qc",
     "permutation_moments",
+    "saddlepoint_tilt",
     "score_residual",
     "skew_normal_log10_p",
     "theta_bracket",
@@ -47,4 +49,5 @@ __all__ = [
     "theta_loglik",
     "theta_newton_update",
     "tier1_statistics",
+    "tier2_log10_p",
 ]
