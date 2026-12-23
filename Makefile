@@ -58,7 +58,12 @@ test-api: FORCE
 	pytest -v tests/api
 
 test-perturb-seek: FORCE
+ifeq (${TEST_DEVICES}, 2)
+	pytest -v -k multi_device tests/perturb_seek
+else
+	# default
 	pytest -v tests/perturb_seek
+endif
 
 test-examples: FORCE
 	rm -r /tmp/test_examples || true

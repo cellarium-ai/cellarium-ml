@@ -200,7 +200,10 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.10"]
+        devices: ["1", "2"]
 
+    env:
+      TEST_DEVICES: ${{ matrix.devices }}
     steps:
     - uses: actions/checkout@v2
     - name: Set up Python ${{ matrix.python-version }}
