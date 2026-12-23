@@ -11,6 +11,7 @@ Functions with no data access, shared by perturb_seek's models, its orchestrator
 from cellarium.ml.utilities.perturb_seek.fdr import bh, bh_cutoff
 from cellarium.ml.utilities.perturb_seek.nb import (
     THETA_BOUNDS,
+    cell_design,
     nb_mean,
     score_residual,
     theta_bracket,
@@ -33,6 +34,7 @@ __all__ = [
     "THETA_BOUNDS",
     "bh",
     "bh_cutoff",
+    "cell_design",
     "fold_change",
     "nb_mean",
     "pass_qc",

@@ -40,7 +40,9 @@ def test_tier1_statistics_match_enumeration():
     refs = [[rng.normal(size=ref_sizes[h, g]) for g in range(2)] for h in range(2)]
     n_kh = torch.tensor([[2.0, 2.0]], dtype=torch.float64)
     sums_kg = tuple(torch.tensor(2 * (guide**p).sum(0, keepdims=True)) for p in (1, 2, 3))
-    ref_sums_hg = tuple(torch.tensor([[(refs[h][g] ** p).sum() for g in range(2)] for h in range(2)]) for p in (1, 2, 3))
+    ref_sums_hg = tuple(
+        torch.tensor([[(refs[h][g] ** p).sum() for g in range(2)] for h in range(2)]) for p in (1, 2, 3)
+    )
     T, skew = ps.tier1_statistics(n_kh, sums_kg, torch.tensor(ref_sizes, dtype=torch.float64), ref_sums_hg)
     for g in range(2):
         pools = [np.concatenate([guide[:, g], refs[h][g]]) for h in range(2)]
@@ -108,7 +110,8 @@ def test_skew_normal_log10_p_clamps():
 def test_bh_matches_scipy():
     rng = np.random.default_rng(2)
     # with a NaN (not a test) and a p-value of 1e-400, below float64's range: 0 as p, -400 as log10 p
-    log10_p = np.concatenate([np.log10(rng.uniform(size=900)), np.log10(rng.uniform(0, 1e-3, size=100)), [np.nan, -400]])
+    log10_p = np.log10(np.concatenate([rng.uniform(size=900), rng.uniform(0, 1e-3, size=100)]))
+    log10_p = np.append(log10_p, [np.nan, -400])
     rng.shuffle(log10_p)
     p = 10**log10_p
     tested = ~np.isnan(p)
@@ -147,7 +150,8 @@ def test_theta_profile_matches_scipy():
 
         def neg_loglik(log_t, g=g):
             t = np.exp(log_t)
-            terms = special.gammaln(x[:, g] + t) - special.gammaln(t) + t * np.log(t) - (x[:, g] + t) * np.log(mu[:, g] + t)
+            y, m = x[:, g], mu[:, g]
+            terms = special.gammaln(y + t) - special.gammaln(t) + t * np.log(t) - (y + t) * np.log(m + t)
             return -(w[:, g] * terms).sum()
 
         bounds = np.log(ps.THETA_BOUNDS)

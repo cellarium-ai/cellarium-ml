@@ -4,12 +4,12 @@
 import lightning.pytorch as pl
 import numpy as np
 import torch
-import torch.distributed as dist
-from lightning.pytorch.strategies import DDPStrategy
 
 from cellarium.ml.models.model import CellariumModel
+from cellarium.ml.utilities.distributed import all_reduce_sums, check_strategy_for_sums
 from cellarium.ml.utilities.perturb_seek import (
     THETA_BOUNDS,
+    cell_design,
     nb_mean,
     theta_bracket,
     theta_log_derivatives,
@@ -97,7 +97,7 @@ class NegativeBinomialRegression(CellariumModel):
         n_batch: int = 1,
         n_log_covariates: int = 0,
         n_covariates: int = 0,
-        exclude_kg: np.ndarray | None = None,
+        exclude_kg: list[list[bool]] | np.ndarray | None = None,
         min_nonzero: int = 1,
         max_iter: int = 50,
         tol: float = 1e-10,
@@ -188,8 +188,10 @@ class NegativeBinomialRegression(CellariumModel):
         assert_columns_and_array_lengths_equal("x_ng", x_ng, "var_names_g", var_names_g)
         assert_arrays_equal("var_names_g", var_names_g, "self.var_names_g", self.var_names_g)
         y = x_ng.to(torch.float64)
-        z_nc = self._covariates(y, log_covariates_nc, covariates_nc)
-        b_n = y.new_zeros(y.shape[0], dtype=torch.long) if batch_index_n is None else batch_index_n.long()
+        b_n, z_nc = cell_design(
+            len(y), batch_index_n, log_covariates_nc, covariates_nc, self.n_log_covariates, self.n_covariates, y.dtype,
+            y.device,
+        )
         w_ng = self._weights(y, group_index_n)
         phase = int(self.phase)
 
@@ -221,21 +223,6 @@ class NegativeBinomialRegression(CellariumModel):
                 self.d2_g += d2
         return {}
 
-    def _covariates(
-        self, y: torch.Tensor, log_covariates_nc: torch.Tensor | None, covariates_nc: torch.Tensor | None
-    ) -> torch.Tensor:
-        n, parts = y.shape[0], []
-        for name, value, expected, fn in (
-            ("log_covariates_nc", log_covariates_nc, self.n_log_covariates, torch.log),
-            ("covariates_nc", covariates_nc, self.n_covariates, lambda v: v),
-        ):
-            got = 0 if value is None else value.reshape(n, -1).shape[1]
-            if got != expected:
-                raise ValueError(f"{name} has {got} columns, but the model was made with {expected}.")
-            if value is not None:
-                parts.append(fn(value.reshape(n, -1).to(torch.float64)))
-        return torch.cat(parts, dim=1) if parts else y.new_zeros(n, 0)
-
     def _weights(self, y: torch.Tensor, group_index_n: torch.Tensor | None) -> torch.Tensor:
         if self._exclude_kg is None:
             return torch.ones_like(y)
@@ -256,6 +243,11 @@ class NegativeBinomialRegression(CellariumModel):
         return [self.loglik_jg] if phase == THETA_GRID else [self.d1_g, self.d2_g]
 
     @property
+    def is_fitted(self) -> bool:
+        """Whether the fit has finished: ``beta_gd`` and ``theta_g`` hold the result."""
+        return int(self.phase) == DONE
+
+    @property
     def max_epochs(self) -> int:
         """The most epochs the fit can take: ``max_iter + 1`` IRLS, one θ grid and ``max_theta_iter`` Newton epochs.
         The trainer's ``max_epochs`` must be at least this; the fit usually stops sooner."""
@@ -268,15 +260,11 @@ class NegativeBinomialRegression(CellariumModel):
                 f"NegativeBinomialRegression can take up to {self.max_epochs} epochs, but the trainer's max_epochs is "
                 f"{trainer.max_epochs}. Use the model's max_epochs."
             )
-        if trainer.world_size > 1:
-            if not isinstance(trainer.strategy, DDPStrategy):
-                raise ValueError("NegativeBinomialRegression requires the DDP strategy.")
-            if trainer.strategy._ddp_kwargs.get("broadcast_buffers") is not False:
-                raise ValueError("NegativeBinomialRegression requires broadcast_buffers=False.")
+        check_strategy_for_sums(trainer, type(self).__name__)
 
     def on_train_end(self, trainer: pl.Trainer) -> None:
         """Checks that the fit finished: training can also end on another of the trainer's limits."""
-        if int(self.phase) != DONE:
+        if not self.is_fitted:
             raise RuntimeError(
                 f"Training ended before NegativeBinomialRegression finished its fit (epoch {trainer.current_epoch}, "
                 f"phase {int(self.phase)}). Check the trainer's limits: max_steps, max_time, limit_train_batches."
@@ -286,10 +274,8 @@ class NegativeBinomialRegression(CellariumModel):
     def on_train_epoch_end(self, trainer: pl.Trainer) -> None:
         """Combine the sums of all devices, take the step of the current phase, and stop once every gene is done."""
         sums = self._sums()
-        if trainer.world_size > 1:
-            first = int(self.phase) == IRLS and int(self.iteration) == 0
-            for s in sums + ([self.n_nonzero_g] if first else []):
-                dist.all_reduce(s, op=dist.ReduceOp.SUM)
+        first = int(self.phase) == IRLS and int(self.iteration) == 0
+        all_reduce_sums(trainer, sums + ([self.n_nonzero_g] if first else []))
         {IRLS: self._irls_step, THETA_GRID: self._theta_start, THETA_NEWTON: self._theta_step}[int(self.phase)]()
         for s in sums:
             s.zero_()

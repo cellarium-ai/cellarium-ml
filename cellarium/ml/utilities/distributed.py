@@ -9,9 +9,12 @@ This module contains helper functions for distributed training.
 """
 
 import warnings
+from collections.abc import Iterable
 
+import lightning.pytorch as pl
 import torch
 import torch.distributed as dist
+from lightning.pytorch.strategies import DDPStrategy
 from torch.utils.data import get_worker_info as _get_worker_info
 
 
@@ -77,3 +80,26 @@ def get_worker_info() -> tuple[int, int]:
         worker_id = worker_info.id
         num_workers = worker_info.num_workers
     return worker_id, num_workers
+
+
+def check_strategy_for_sums(trainer: pl.Trainer, owner: str) -> None:
+    """
+    For a model whose state is sums over the cells of each device, combined by :func:`all_reduce_sums`: with several
+    devices, the trainer must use DDP with ``broadcast_buffers=False``, or rank 0's sums would overwrite the others'
+    at every step.
+
+    Raises:
+        ValueError: If it does not.
+    """
+    if trainer.world_size > 1:
+        if not isinstance(trainer.strategy, DDPStrategy):
+            raise ValueError(f"{owner} requires the DDP strategy.")
+        if trainer.strategy._ddp_kwargs.get("broadcast_buffers") is not False:
+            raise ValueError(f"{owner} requires broadcast_buffers=False.")
+
+
+def all_reduce_sums(trainer: pl.Trainer, tensors: Iterable[torch.Tensor]) -> None:
+    """Sum each of ``tensors`` over the devices, in place, when there are several."""
+    if trainer.world_size > 1:
+        for tensor in tensors:
+            dist.all_reduce(tensor, op=dist.ReduceOp.SUM)

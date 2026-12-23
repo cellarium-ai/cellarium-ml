@@ -22,6 +22,39 @@ import torch
 THETA_BOUNDS = (0.01, 1000.0)
 
 
+def cell_design(
+    n_cells: int,
+    batch_index_n: torch.Tensor | None,
+    log_covariates_nc: torch.Tensor | None,
+    covariates_nc: torch.Tensor | None,
+    n_log_covariates: int,
+    n_covariates: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    The cells' rows of the design: their batch codes (0 without batches) and their covariates
+    ``[log(log_covariates), covariates]``, ``(n, C)`` in ``dtype``.
+
+    Raises:
+        ValueError: If a covariate matrix does not have the number of columns the model was made with.
+    """
+    parts = []
+    for name, value, expected, fn in (
+        ("log_covariates_nc", log_covariates_nc, n_log_covariates, torch.log),
+        ("covariates_nc", covariates_nc, n_covariates, lambda v: v),
+    ):
+        value = None if value is None else value.reshape(n_cells, -1).to(dtype)
+        got = 0 if value is None else value.shape[1]
+        if got != expected:
+            raise ValueError(f"{name} has {got} columns, but the model was made with {expected}.")
+        if value is not None:
+            parts.append(fn(value))
+    covariates = torch.cat(parts, dim=1) if parts else torch.zeros(n_cells, 0, dtype=dtype, device=device)
+    batch = torch.zeros(n_cells, dtype=torch.long, device=device) if batch_index_n is None else batch_index_n.long()
+    return batch, covariates
+
+
 def nb_mean(covariates_nc: torch.Tensor, batch_index_n: torch.Tensor, beta_gd: torch.Tensor) -> torch.Tensor:
     """
     The NB mean μ for every cell and gene.
