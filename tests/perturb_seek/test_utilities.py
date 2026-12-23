@@ -66,56 +66,59 @@ def standardized_skewnorm(a: float):
 
 
 @pytest.mark.parametrize("a", [-8.0, -2.0, -0.5, -0.05, 0.0, 0.3, 1.0, 4.0])
-def test_skew_normal_p_matches_scipy(a):
+def test_skew_normal_log10_p_matches_scipy(a):
     dist, skew = standardized_skewnorm(a)
     T = np.linspace(-20, 20, 81)
-    p, clamped = ps.skew_normal_p(T, np.full_like(T, skew))
+    log10_p, clamped = ps.skew_normal_log10_p(T, np.full_like(T, skew))
     expected = np.minimum(1, 2 * np.minimum(dist.cdf(T), dist.sf(T)))
     keep = expected > 1e-12  # beyond, scipy's numerical integration of the light tail drifts (~1e-3 at 1e-240)
-    np.testing.assert_allclose(p[keep], expected[keep], rtol=1e-6)
+    np.testing.assert_allclose(10 ** log10_p[keep], expected[keep], rtol=1e-6)
     assert not clamped.any()
 
 
-@pytest.mark.parametrize("a", [-8.0, -0.5, 0.3, 4.0])
-def test_skew_normal_light_tail_to_1e_300(a):
-    """The light tail, where Owen's T cancels, against adaptive quadrature of the density scaled by its value at
-    the point (an independent method)."""
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("a", [-8.0, -0.5, 0.0, 0.3, 4.0])
+def test_skew_normal_log10_p_tails_beyond_float64(a, side):
+    """Both tails, down to 1e-1000, against adaptive quadrature of the density scaled by its value at the point (an
+    independent method). This covers the light tail, where Owen's T cancels, and p-values below float64's range."""
     dist, skew = standardized_skewnorm(a)
-    sign = np.sign(a)  # the light tail is on the left for a > 0
+    s = 1 if side == "left" else -1  # P(Z >= z) = P(-Z <= -z), with -Z ~ SN(-a): mirror the tail to the left
     loc, scale = dist.kwds["loc"], dist.kwds["scale"]
 
-    def log_f(t):  # standard SN(|a|), mirrored so that the light tail is on the left
-        return np.log(2) + stats.norm.logpdf(t) + special.log_ndtr(abs(a) * t)
+    def log_f(t):
+        return np.log(2) + stats.norm.logpdf(t) + special.log_ndtr(s * a * t)
 
-    T = -sign * np.linspace(3, 60, 2000)
-    p, _ = ps.skew_normal_p(T, np.full_like(T, skew))
-    tail = np.flatnonzero((p > 1e-300) & (p < 1e-6))  # where the quadrature replaces Owen's T
+    T = -s * np.linspace(3, 80, 3000)
+    log10_p, _ = ps.skew_normal_log10_p(T, np.full_like(T, skew))
+    tail = np.flatnonzero((log10_p > -1000) & (log10_p < -6))  # where the quadrature replaces Owen's T
     pick = tail[np.linspace(0, len(tail) - 1, 20).astype(int)]
     expected = []
-    for h in sign * (T[pick] - loc) / scale:
-        width = 50 / (a * a * abs(h) + abs(h))  # ~50 decay lengths of the integrand below h
-        val, _ = integrate.quad(lambda t: np.exp(log_f(t) - log_f(h)), h - width, h, epsabs=0, epsrel=1e-12)
-        expected.append(np.log(2) + log_f(h) + np.log(val))
-    np.testing.assert_allclose(np.log(p[pick]), expected, rtol=1e-9)
+    for h in s * (T[pick] - loc) / scale:
+        lam = -h + s * a * np.exp(stats.norm.logpdf(s * a * h) - special.log_ndtr(s * a * h))  # decay rate below h
+        val, _ = integrate.quad(lambda t: np.exp(log_f(t) - log_f(h)), h - 50 / lam, h, epsabs=0, epsrel=1e-12)
+        expected.append((np.log(2) + log_f(h) + np.log(val)) / np.log(10))
+    np.testing.assert_allclose(log10_p[pick], expected, rtol=1e-9)
 
 
-def test_skew_normal_p_clamps():
-    p, clamped = ps.skew_normal_p(np.array([0.5, 0.5]), np.array([0.5, 1.5]))
-    assert list(clamped) == [False, True] and np.isfinite(p).all()
+def test_skew_normal_log10_p_clamps():
+    log10_p, clamped = ps.skew_normal_log10_p(np.array([0.5, 0.5]), np.array([0.5, 1.5]))
+    assert list(clamped) == [False, True] and np.isfinite(log10_p).all()
 
 
 def test_bh_matches_scipy():
     rng = np.random.default_rng(2)
-    p = np.concatenate([rng.uniform(size=900), rng.uniform(0, 1e-3, size=100), [np.nan, 0.0]])
-    rng.shuffle(p)
-    finite = np.isfinite(p)
+    # with a NaN (not a test) and a p-value of 1e-400, below float64's range: 0 as p, -400 as log10 p
+    log10_p = np.concatenate([np.log10(rng.uniform(size=900)), np.log10(rng.uniform(0, 1e-3, size=100)), [np.nan, -400]])
+    rng.shuffle(log10_p)
+    p = 10**log10_p
+    tested = ~np.isnan(p)
     expected = np.zeros(len(p), dtype=bool)
-    expected[finite] = stats.false_discovery_control(p[finite]) <= 0.1
-    np.testing.assert_array_equal(ps.bh(p, 0.1), expected)
+    expected[tested] = stats.false_discovery_control(p[tested]) <= 0.1
+    np.testing.assert_array_equal(ps.bh(log10_p, 0.1), expected)
     # the cutoff from the p-values <= alpha alone, as read back from disk
-    small = p[finite & (p <= 0.1)]
-    assert ps.bh_cutoff(small, int(finite.sum()), 0.1) == ps.bh_cutoff(p[finite], int(finite.sum()), 0.1)
-    assert not ps.bh(np.array([0.5, 0.9]), 0.1).any()
+    m = int(tested.sum())
+    assert ps.bh_cutoff(log10_p[tested & (p <= 0.1)], m, 0.1) == ps.bh_cutoff(log10_p[tested], m, 0.1)
+    assert not ps.bh(np.log10([0.5, 0.9]), 0.1).any()
 
 
 def test_theta_profile_matches_scipy():

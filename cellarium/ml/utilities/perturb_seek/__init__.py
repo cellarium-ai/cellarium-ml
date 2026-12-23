@@ -24,7 +24,7 @@ from cellarium.ml.utilities.perturb_seek.tier1 import (
     fold_change,
     pass_qc,
     permutation_moments,
-    skew_normal_p,
+    skew_normal_log10_p,
     tier1_statistics,
 )
 
@@ -38,7 +38,7 @@ __all__ = [
     "pass_qc",
     "permutation_moments",
     "score_residual",
-    "skew_normal_p",
+    "skew_normal_log10_p",
     "theta_bracket",
     "theta_log_derivatives",
     "theta_log_grid",

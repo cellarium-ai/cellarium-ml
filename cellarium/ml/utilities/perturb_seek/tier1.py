@@ -20,7 +20,7 @@ import torch
 from scipy import special
 
 MAX_SKEW = 0.99 * 0.995  # the skew-normal's skewness is below ~0.9953 in magnitude
-_OWENS_T_FLOOR = 1e-6  # light-tail probabilities below this are integrated (see skew_normal_p)
+_OWENS_T_FLOOR = 1e-6  # tail probabilities below this are integrated (see skew_normal_log10_p)
 _LAGUERRE_NODES, _LAGUERRE_WEIGHTS = np.polynomial.laguerre.laggauss(48)
 
 
@@ -69,19 +69,20 @@ def tier1_statistics(
     return torch.where(var > 0, T, torch.nan), third / var**1.5
 
 
-def skew_normal_p(T: np.ndarray, skew: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def skew_normal_log10_p(T: np.ndarray, skew: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """
-    Two-sided p-value of ``T`` under the skew-normal with mean 0, sd 1 and the given skewness, in float64.
+    ``log10`` of the two-sided p-value of ``T`` under the skew-normal with mean 0, sd 1 and the given skewness, in
+    float64. It never underflows, so the most significant pairs keep their order.
 
-    The tail probabilities come from Owen's T function, except in the light tail (left for positive skewness)
-    below :data:`_OWENS_T_FLOOR`. There ``Φ(h) - 2T(h, α)`` cancels and loses every digit below ~1e-16, so the
-    tail is integrated instead (:func:`_log_light_tail`).
+    The tail probability comes from Owen's T function down to :data:`_OWENS_T_FLOOR`. Below that it is integrated
+    in log space (:func:`_log_left_tail`): on the light side (left for positive skewness) ``Φ(h) - 2T(h, α)``
+    cancels and loses every digit below ~1e-16, and on either side the probability can be below float64's range.
 
     The skewness is clamped to :data:`MAX_SKEW`. Pairs that are clamped (and others with large skewness) are routed
     to tier 2.
 
     Returns:
-        ``p = min(1, 2 min(F, 1 - F))`` and whether the skewness was clamped.
+        ``log10 p`` with ``p = min(1, 2 min(F, 1 - F))``, and whether the skewness was clamped.
     """
     skew = np.asarray(skew, dtype=np.float64)
     clamped = np.abs(skew) > MAX_SKEW
@@ -94,19 +95,21 @@ def skew_normal_p(T: np.ndarray, skew: np.ndarray) -> tuple[np.ndarray, np.ndarr
     h = (np.asarray(T, dtype=np.float64) + omega * b * delta) / omega
     t = special.owens_t(h, alpha)
     cdf, sf = special.ndtr(h) - 2 * t, special.ndtr(-h) + 2 * t
-    # the light tail: P(Z <= h) for α > 0, and P(Z >= h) = P(-Z <= -h) with -Z ~ SN(-α) for α < 0
-    light = np.where(alpha > 0, cdf, sf)
-    redo = (alpha != 0) & (light < _OWENS_T_FLOOR)
-    light[redo] = np.exp(_log_light_tail(np.sign(alpha[redo]) * h[redo], np.abs(alpha[redo])))
-    cdf, sf = np.where(alpha > 0, light, cdf), np.where(alpha < 0, light, sf)
-    return np.clip(2 * np.minimum(cdf, sf), 0.0, 1.0), clamped
+    left = cdf <= sf
+    tail = np.where(left, cdf, sf)
+    redo = tail < _OWENS_T_FLOOR
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_tail = np.log(tail)
+    # P(Z >= h) = P(-Z <= -h), with -Z ~ SN(-α)
+    log_tail[redo] = _log_left_tail(np.where(left, h, -h)[redo], np.where(left, alpha, -alpha)[redo])
+    return np.minimum(0.0, (np.log(2) + log_tail) / np.log(10)), clamped
 
 
-def _log_light_tail(h: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+def _log_left_tail(h: np.ndarray, alpha: np.ndarray) -> np.ndarray:
     """
-    ``log P(Z <= h)`` for ``Z ~ SN(α)``, ``α > 0``, in the left tail, by Gauss–Laguerre quadrature in log space.
+    ``log P(Z <= h)`` for ``Z ~ SN(α)`` and ``h`` in the left tail, by Gauss–Laguerre quadrature in log space.
 
-    With ``f`` the density and ``λ = -d/dh log f(h)``, ``P(Z <= h) = f(h)/λ ∫ e^{-v} g(v) dv`` with
+    With ``f`` the density and ``λ = d/dh log f(h) > 0``, ``P(Z <= h) = f(h)/λ ∫ e^{-v} g(v) dv`` with
     ``g(v) = f(h - v/λ) e^v / f(h)``. ``log f`` is concave, so ``0 < g <= 1`` and the quadrature converges fast.
     """
 
