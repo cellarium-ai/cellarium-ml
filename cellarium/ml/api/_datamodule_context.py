@@ -95,7 +95,8 @@ class CellValuesField:
 
     Args:
         names: The names of the columns of ``values``.
-        values: ``(n_cells, len(names))``, in the order of the cells of the data.
+        values: ``(n_cells, len(names))``, in the order of the cells of the data; or ``(n_cells,)`` for one name, which
+            puts ``(n,)`` values into the batches.
     """
 
     names: tuple[str, ...]

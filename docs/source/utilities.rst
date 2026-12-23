@@ -28,3 +28,6 @@ Utilities
 
 .. automodule:: cellarium.ml.utilities.perturb_seek.fdr
    :members:
+
+.. automodule:: cellarium.ml.utilities.perturb_seek.guides
+   :members:

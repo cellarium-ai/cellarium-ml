@@ -20,9 +20,75 @@ decision), and the tail comes back as ``log10 p``, which does not underflow.
 
 import math
 
+import numpy as np
 import torch
 
 _LN10 = math.log(10.0)
+
+
+def route_to_tier2(
+    log10_p: np.ndarray, skew: np.ndarray, log10_cutoff: float | np.ndarray, floor: float
+) -> np.ndarray:
+    """
+    Which pairs tier 2 tests (decision 14): those with tier-1 ``p < max(2c, floor)`` and ``|skew| > 0.25``, those with
+    ``p < 0.05`` and ``|skew| ≥ 0.5``, and every pair with ``p < 1e-6``. ``c`` is the BH cutoff of the pair's family
+    on tier-1 p-values (``log10_cutoff``, one or one per pair; ``-inf`` if BH rejects nothing). NaN p-values (pairs
+    that fail QC) are never routed.
+    """
+    bound = np.log10(np.maximum(2 * 10.0 ** np.asarray(log10_cutoff), floor))
+    skew = np.abs(skew)
+    with np.errstate(invalid="ignore"):
+        return ((skew > 0.25) & (log10_p < bound)) | ((skew >= 0.5) & (log10_p < np.log10(0.05))) | (log10_p < -6)
+
+
+def pool_blocks(
+    tested_s: torch.Tensor,
+    tested_start_p: torch.Tensor,
+    tested_n_ph: torch.Tensor,
+    reference_s: torch.Tensor,
+    reference_start_p: torch.Tensor,
+    reference_n_h: torch.Tensor,
+    reference_group_m: torch.Tensor,
+    excluded_pk: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    The input of :func:`tier2_log10_p` from gathered residuals: one block per (pair, stratum) with guide cells, its
+    pool the pair's guide cells in the stratum and the stratum's reference cells.
+
+    Args:
+        tested_s: The residuals of the guide cells: pair ``p``'s from ``tested_start_p[p]`` on, by stratum, with
+            ``tested_n_ph[p, h]`` in stratum ``h``.
+        tested_start_p: See ``tested_s``.
+        tested_n_ph: See ``tested_s``.
+        reference_s: The residuals of the reference cells: pair ``p``'s (those of its gene) from
+            ``reference_start_p[p]`` on, by stratum, with ``reference_n_h[h]`` in stratum ``h`` (the same cells for
+            every gene).
+        reference_start_p: See ``reference_s``.
+        reference_n_h: See ``reference_s``.
+        reference_group_m: The group of each reference cell, in their order within a gene's residuals.
+        excluded_pk: Which groups are left out of the reference of each pair, if any are.
+
+    Returns:
+        ``a_bm``, ``valid_bm``, ``tested_bm`` and ``pair_b``.
+    """
+    pair_b, h_b = torch.nonzero(tested_n_ph > 0, as_tuple=True)
+    n_b, ref_n_b = tested_n_ph[pair_b, h_b], reference_n_h[h_b]
+    tested_off_b = tested_start_p[pair_b] + (tested_n_ph.cumsum(1) - tested_n_ph)[pair_b, h_b]
+    ref_first_b = (reference_n_h.cumsum(0) - reference_n_h)[h_b]  # within a gene's residuals
+    col_m = torch.arange(int((n_b + ref_n_b).max()) if len(n_b) else 0, device=tested_s.device)
+    tested_bm = col_m < n_b.unsqueeze(1)
+    valid_bm = col_m < (n_b + ref_n_b).unsqueeze(1)
+    # the position of each reference cell within its gene's residuals (clamped where it is not a reference cell)
+    ref_m_bm = (ref_first_b.unsqueeze(1) + col_m - n_b.unsqueeze(1)).clamp(0, max(len(reference_group_m) - 1, 0))
+    a_bm = torch.where(
+        tested_bm,
+        tested_s[(tested_off_b.unsqueeze(1) + col_m).clamp(max=max(len(tested_s) - 1, 0))],
+        reference_s[(reference_start_p[pair_b].unsqueeze(1) + ref_m_bm).clamp(max=max(len(reference_s) - 1, 0))],
+    )
+    if excluded_pk is not None:
+        excluded_bm = excluded_pk[pair_b.unsqueeze(1), reference_group_m[ref_m_bm]]
+        valid_bm = valid_bm & (tested_bm | ~excluded_bm)
+    return a_bm, valid_bm, tested_bm, pair_b
 
 
 def tier2_log10_p(

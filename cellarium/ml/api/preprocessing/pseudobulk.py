@@ -15,10 +15,10 @@ from cellarium.ml.api import _sampling
 from cellarium.ml.api._data_transforms import (
     OnePassRecipe,
     _gb,
+    accumulator_budget,
     find_trained,
     fit_or_reuse,
     for_genes,
-    memory_available,
 )
 from cellarium.ml.api._datamodule_context import check_batch_key
 from cellarium.ml.api._features import feature_mask
@@ -267,12 +267,11 @@ def _features_per_pass(
     if find_trained(cdata, recipe) is not None:
         return n_left
     per_feature = recipe.accumulator_bytes(cdata, _ACCUMULATOR_DTYPE) / len(recipe.var_names_g(cdata))
-    host, *gpus = memory_available(accelerator).values()
-    budget = min([(host - reserved) / 2, *(0.9 * n_bytes for n_bytes in gpus)])
-    n_features = int(max(budget, 0) // per_feature)
+    budget = accumulator_budget(accelerator, reserved)
+    n_features = int(budget // per_feature)
     if n_features == 0:
         raise MemoryError(
-            f"The statistics of one feature by group take {_gb(per_feature)}, but there is {_gb(max(budget, 0))} for "
+            f"The statistics of one feature by group take {_gb(per_feature)}, but there is {_gb(budget)} for "
             f"them (half the memory of the host available beyond {_gb(reserved)} for the dense arrays of the result, "
             "and 90% of that of the GPU). To need less: fewer groups (min_cells), no variances (variance=False), or "
             "neither normalize_total nor log1p (sparse sums rather than dense means)."

@@ -194,33 +194,38 @@ class NegativeBinomialRegression(CellariumModel):
         )
         w_ng = self._weights(y, group_index_n)
         phase = int(self.phase)
+        first = phase == IRLS and int(self.iteration) == 0
+        # only the genes still iterating: the sums of the frozen ones are not used
+        done_g = {IRLS: self.converged_g, THETA_NEWTON: self.theta_converged_g}.get(phase)
+        g = slice(None) if first or done_g is None or not bool(done_g.any()) else torch.nonzero(~done_g).squeeze(1)
+        y, w_ng = y[:, g], w_ng[:, g]
 
         if phase == IRLS:
-            if int(self.iteration) == 0:  # R's start for the Poisson family
+            if first:  # R's start for the Poisson family
                 mu = y + 0.1
                 self.n_nonzero_g += (w_ng * (y > 0)).sum(0)
             else:
-                mu = nb_mean(z_nc, b_n, self.beta_gd)
+                mu = nb_mean(z_nc, b_n, self.beta_gd[g])
             eta = mu.log()
             ylogy = torch.where(y > 0, y * torch.log(y / mu), 0.0)
-            self.deviance_g += 2 * (w_ng * (ylogy - (y - mu))).sum(0)
+            self.deviance_g[g] += 2 * (w_ng * (ylogy - (y - mu))).sum(0)
             w = w_ng * mu  # working weights
             wr = w * (eta + (y - mu) / mu)  # times the working response
             onehot_nh = torch.nn.functional.one_hot(b_n, self.n_batch).to(torch.float64)
-            self.ztwz_hg += onehot_nh.T @ w
-            self.ztwr_hg += onehot_nh.T @ wr
-            self.ztwz_hcg += torch.einsum("nh,nc,ng->hcg", onehot_nh, z_nc, w)
-            self.ztwz_gcc += torch.einsum("nc,nd,ng->gcd", z_nc, z_nc, w)
-            self.ztwr_gc += wr.T @ z_nc
+            self.ztwz_hg[:, g] += onehot_nh.T @ w
+            self.ztwr_hg[:, g] += onehot_nh.T @ wr
+            self.ztwz_hcg[..., g] += torch.einsum("nh,nc,ng->hcg", onehot_nh, z_nc, w)
+            self.ztwz_gcc[g] += torch.einsum("nc,nd,ng->gcd", z_nc, z_nc, w)
+            self.ztwr_gc[g] += wr.T @ z_nc
         elif phase in (THETA_GRID, THETA_NEWTON):
-            mu = nb_mean(z_nc, b_n, self.beta_gd)
+            mu = nb_mean(z_nc, b_n, self.beta_gd[g])
             if phase == THETA_GRID:
                 for j, log_theta in enumerate(theta_log_grid(device=y.device)):
                     self.loglik_jg[j] += theta_loglik(y, mu, log_theta.exp(), w_ng)
             else:
-                d1, d2 = theta_log_derivatives(y, mu, self.log_theta_g.exp(), w_ng)
-                self.d1_g += d1
-                self.d2_g += d2
+                d1, d2 = theta_log_derivatives(y, mu, self.log_theta_g[g].exp(), w_ng)
+                self.d1_g[g] += d1
+                self.d2_g[g] += d2
         return {}
 
     def _weights(self, y: torch.Tensor, group_index_n: torch.Tensor | None) -> torch.Tensor:
