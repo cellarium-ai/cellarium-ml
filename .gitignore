@@ -25,3 +25,4 @@ output/
 *.ckpt
 CLAUDE.md
 benchmarking/
+sceptre/
