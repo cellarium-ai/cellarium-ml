@@ -17,7 +17,7 @@ from cellarium.ml.api._data_transforms import accumulator_budget
 from cellarium.ml.api._datamodule_context import cell_values_field
 from cellarium.ml.api._features import feature_mask
 from cellarium.ml.api.cellariumdata import CellariumData, CellariumDataView
-from cellarium.ml.api.tools._perturb_seek import Cells, Family, Settings, cutoffs, read_pairs, run_family
+from cellarium.ml.api.tools._perturb_seek import Cells, Family, Settings, cutoff, read_pairs, run_families
 from cellarium.ml.data import DistributedDeltaCellsCollection
 from cellarium.ml.utilities import perturb_seek as ps
 
@@ -43,7 +43,8 @@ def perturb_seek(
     fdr: float = 0.1,
     fold_change_se: bool = False,
     n_folds: int = 3,
-    max_rounds: int = 3,
+    min_exclusion_log2fc: float = 1.0,
+    max_rounds: int = 5,
     tier2_floor: float = 1e-2,
     tier2_samples: int = 2000,
     seed: int = 0,
@@ -60,9 +61,11 @@ def perturb_seek(
     standardized sum to the skew-normal with its exact moments. Tier 2 estimates the exact permutation tail by tilted
     importance sampling, for the pairs that need it (decision 14 of the design).
 
-    Before the discovery run, the NT guides are screened: each fold of a rotation is tested against the other folds,
-    and the genes on which an NT guide has a BH discovery (within the guide) are left out of that guide's reference
-    and fit, until the exclusions stop changing (at most ``max_rounds`` rounds).
+    Before the discovery run, the NT guides are screened: each fold of a rotation is tested against the other folds.
+    An NT guide is left out of the reference and fit of a gene only on overwhelming evidence of an effect on it: a BH
+    discovery among all the NT pairs of the round, with a fold change of at least ``2 ** min_exclusion_log2fc`` either
+    way. The most significant guide of each gene goes first, round after round until a round adds none (at most
+    ``max_rounds`` rounds).
 
     p-values are kept as ``log10 p``, which does not underflow. The results are written to ``output_dir`` step by
     step: a call with the same arguments resumes an interrupted run.
@@ -90,6 +93,9 @@ def perturb_seek(
         fdr: The FDR of the discoveries, and of the NT screen within each NT guide.
         fold_change_se: Whether to also compute the standard error of the fold change (3 more sums per pair).
         n_folds: The folds of the NT screen's rotation.
+        min_exclusion_log2fc: The smallest ``|log2 fold change|`` of an NT guide on a gene for which the NT screen
+            leaves it out of the gene's reference. Weaker effects stay in: they barely move the reference, and leaving
+            out the guides that look extreme by chance would make the reference look less variable than it is.
         max_rounds: The most rounds of the NT screen.
         tier2_floor: The floor of tier 2's routing (decision 14); 0.05 routes every skewed pair with p < 0.05.
         tier2_samples: Tier 2's draws per pair.
@@ -118,6 +124,7 @@ def perturb_seek(
         "fdr": fdr,
         "fold_change_se": fold_change_se,
         "n_folds": n_folds,
+        "min_exclusion_log2fc": min_exclusion_log2fc,
         "max_rounds": max_rounds,
         "tier2_floor": tier2_floor,
         "tier2_samples": tier2_samples,
@@ -132,7 +139,7 @@ def perturb_seek(
     nt_k = guides["non_targeting"].to_numpy()
     nt_cells = _nt_cells(cdata, cells, nt_k, path)
     print(f"perturb_seek: {cdata.n_obs} cells, {len(guides)} guides ({nt_k.sum()} NT), {len(tested)} genes, {len(chunks)} chunks")
-    excluded, last_round = _nt_screen(path, settings, guides, nt_cells, chunks, n_folds, max_rounds)
+    excluded, last_round = _nt_screen(path, settings, guides, nt_cells, chunks, n_folds, min_exclusion_log2fc, max_rounds)
 
     targeting = np.flatnonzero(~nt_k)
     discovery = Family(
@@ -145,10 +152,9 @@ def perturb_seek(
         nt_k,
         _nt_index(nt_k),
         excluded,
-        by_row=False,
     )
     print("perturb_seek: discovery")
-    run_family(discovery, settings, chunks)
+    run_families([discovery], settings, chunks)
     discoveries = _write_discoveries(discovery, settings, chunks, path)
 
     fits = pd.concat([pq.read_table(discovery.file("fit", c)).to_pandas() for c in range(len(chunks))])
@@ -306,11 +312,20 @@ def _nt_screen(
     nt_cells: Cells,
     chunks: list[np.ndarray],
     n_folds: int,
+    min_log2fc: float,
     max_rounds: int,
 ) -> tuple[dict[int, set[str]], int]:
     """
-    The gene-level NT screen: in each round, each fold of NT guides is tested against the others, each guide its own
-    family; its BH discoveries are its exclusions in the next round. It stops when they stop changing.
+    The gene-level NT screen: in each round, each fold of NT guides is tested against the others, with one BH over
+    all the NT pairs of the round. The pairs it discovers with ``|log2 fold change| >= min_log2fc`` are the candidates;
+    on each gene, the most significant candidate that is not excluded yet is excluded from the next round on. It stops
+    when a round adds none.
+
+    The bar is high (decisions of 2026-12-24): an NT guide stays in the reference unless the evidence of an effect is
+    overwhelming. One BH over the round, not one per guide: per guide, a few tested genes make it lenient, and a
+    guide's strong hit lowers the bar for its other genes. One exclusion per gene and round, strongest first: a guide
+    with an effect on a gene shifts the other folds' reference of the gene, so the guides tested against it can look
+    affected too; without it, they do not.
 
     Returns:
         The exclusions (guide code to genes), and the last round.
@@ -321,18 +336,23 @@ def _nt_screen(
     fold_of = ps.balanced_folds(n_cells, n_folds, settings.seed)
     excluded: dict[int, set[str]] = {}
     for round in range(max_rounds):
-        found: dict[int, set[str]] = {}
-        for fold, family in enumerate(_folds(path, round, guides, nt_cells, fold_of, excluded)):
-            print(f"perturb_seek: NT screen, round {round}, fold {fold}")
-            run_family(family, settings, chunks)
-            cutoff_r = cutoffs(family, settings, len(chunks), final=True)
-            for frame in _final_pairs(family, settings, chunks, ["row", "response_id", "pass_qc"]):
-                hits = frame[frame["log10_p_value"].to_numpy() <= cutoff_r[frame["row"].to_numpy()]]
-                for row, genes in hits.groupby("row")["response_id"]:
-                    found.setdefault(int(nt_codes[fold_of == fold][row]), set()).update(genes.astype(str))
-        if found == excluded:
+        print(f"perturb_seek: NT screen, round {round}")
+        families = _folds(path, round, guides, nt_cells, fold_of, excluded)
+        run_families(families, settings, chunks)
+        log10_cutoff = cutoff(families, settings, len(chunks), final=True)
+        hits = []
+        for fold, family in enumerate(families):
+            for frame in _final_pairs(family, settings, chunks, ["row", "response_id", "log_2_fold_change"]):
+                frame = frame[(frame["log10_p_value"] <= log10_cutoff) & (frame["log_2_fold_change"].abs() >= min_log2fc)]
+                guide = nt_codes[fold_of == fold][frame["row"].to_numpy()]
+                gene = frame["response_id"].astype(str).to_numpy()
+                hits.append(pd.DataFrame({"guide": guide, "gene": gene, "log10_p": frame["log10_p_value"].to_numpy()}))
+        hits = pd.concat(hits, ignore_index=True)
+        new = hits[[gene not in excluded.get(k, ()) for k, gene in zip(hits["guide"], hits["gene"])]]
+        if new.empty:
             return excluded, round
-        excluded = found
+        for k, gene in new.sort_values("log10_p", kind="stable").drop_duplicates("gene")[["guide", "gene"]].to_numpy():
+            excluded.setdefault(int(k), set()).add(gene)
     return excluded, max_rounds - 1
 
 
@@ -358,7 +378,6 @@ def _folds(
                 reference_k,
                 _nt_index(nt_k),
                 excluded,
-                by_row=True,
             )
         )
     return families
@@ -377,8 +396,8 @@ def _final_pairs(family: Family, settings: Settings, chunks: list[np.ndarray], c
 
 def _write_discoveries(family: Family, settings: Settings, chunks: list[np.ndarray], path: Path) -> pd.DataFrame:
     """The family's BH discoveries on the final p-values, written to ``discoveries.parquet`` in ``path``."""
-    cutoff = cutoffs(family, settings, len(chunks), final=True)[0]
-    frames = [frame[frame["log10_p_value"] <= cutoff] for frame in _final_pairs(family, settings, chunks, None)]
+    log10_cutoff = cutoff([family], settings, len(chunks), final=True)
+    frames = [frame[frame["log10_p_value"] <= log10_cutoff] for frame in _final_pairs(family, settings, chunks, None)]
     discoveries = pd.concat(frames, ignore_index=True).drop(columns=["pair"])
     discoveries.to_parquet(path / "discoveries.parquet", index=False)
     return discoveries
@@ -450,12 +469,12 @@ def _concordance(
     names = discovery.row_names
     index = pd.Index(names)
     sums = np.zeros((len(names), 8))  # n, Σx, Σy, Σxy, Σx², Σy², |S ∩ S_siblings|, |S ∪ S_siblings|
-    cutoff = cutoffs(discovery, settings, len(chunks), final=True)[0]
+    log10_cutoff = cutoff([discovery], settings, len(chunks), final=True)
     for c, genes in enumerate(chunks):
         pairs = read_pairs(discovery.path, c, ["T", "pass_qc"])
         T = pairs["T"].to_numpy(np.float64).reshape(len(names), len(genes))
         passed = pairs["pass_qc"].to_numpy().reshape(T.shape)
-        found = passed & (pairs["log10_p_value"].to_numpy() <= cutoff).reshape(T.shape)
+        found = passed & (pairs["log10_p_value"].to_numpy() <= log10_cutoff).reshape(T.shape)
         for members in siblings.values():
             rows = index.get_indexer(list(members))
             if len(rows) < 2:
@@ -604,9 +623,8 @@ class PerturbSeekOutput:
             nt_k,
             _nt_index(nt_k),
             excluded,
-            by_row=False,
             fits=self.genes().set_index("response_id"),
         )
         chunks = [np.asarray(chunk, dtype=object) for chunk in run["chunks"]]
-        run_family(family, settings, chunks)
+        run_families([family], settings, chunks)
         return _write_discoveries(family, settings, chunks, path)

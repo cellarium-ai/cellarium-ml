@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 """
-The passes of :func:`~cellarium.ml.api.tools.perturb_seek`, for one family of tests at a time: rows of guides
-(``row_k``) tested against the reference guides' cells, gene chunk by gene chunk. Each step writes a file and is
-skipped if its file is there, so an interrupted run resumes.
+The passes of :func:`~cellarium.ml.api.tools.perturb_seek`, for families of tests that share one BH: each family's
+rows of guides (``row_k``) tested against its reference guides' cells, gene chunk by gene chunk. Each step writes a
+file and is skipped if its file is there, so an interrupted run resumes.
 
 Layout of a family's directory:
 
@@ -147,8 +147,7 @@ class Family:
     """
     A family of tests: the rows ``row_k`` of the guides of ``cells``, each tested against the cells of the reference
     guides (``reference_k``) among ``reference`` (the NT cells), on which the null model is also fit. The reference of
-    a gene leaves out the guides ``excluded`` for it (guide code to genes). BH is over all the pairs of the family, or
-    over those of each row (``by_row``).
+    a gene leaves out the guides ``excluded`` for it (guide code to genes).
     """
 
     path: Path
@@ -160,7 +159,6 @@ class Family:
     reference_k: np.ndarray
     nt_index_k: np.ndarray
     excluded: dict[int, set[str]]
-    by_row: bool
     fits: pd.DataFrame | None = None
     n_rows: int = field(init=False)
 
@@ -184,36 +182,35 @@ class Family:
         return excluded
 
 
-def run_family(family: Family, settings: Settings, chunks: list[np.ndarray]) -> None:
-    """Tier 1 of every chunk, then BH of the family on tier 1, then tier 2 of the pairs it routes."""
-    for c, genes in enumerate(chunks):
-        if not family.file("tier1", c).exists():
-            _tier1(family, settings, c, genes)
-    log10_cutoff_r = cutoffs(family, settings, len(chunks), final=False)
-    for c, genes in enumerate(chunks):
-        if not family.file("tier2", c).exists():
-            _tier2(family, settings, c, genes, log10_cutoff_r)
+def run_families(families: list[Family], settings: Settings, chunks: list[np.ndarray]) -> None:
+    """Tier 1 of every chunk of the families, then their BH on tier 1 (one), then tier 2 of the pairs it routes."""
+    for family in families:
+        for c, genes in enumerate(chunks):
+            if not family.file("tier1", c).exists():
+                _tier1(family, settings, c, genes)
+    log10_cutoff = cutoff(families, settings, len(chunks), final=False)
+    for family in families:
+        for c, genes in enumerate(chunks):
+            if not family.file("tier2", c).exists():
+                _tier2(family, settings, c, genes, log10_cutoff)
 
 
-def cutoffs(family: Family, settings: Settings, n_chunks: int, final: bool) -> np.ndarray:
+def cutoff(families: list[Family], settings: Settings, n_chunks: int, final: bool) -> float:
     """
-    The family's BH cutoff of each row (``log10 p``), on tier-1 p-values, or on the final ones. Only the pairs that
-    may be below it are read: tier 1 at most ``fdr``, and routed pairs, whose tier-1 p is at most the routing bound.
+    The BH cutoff (``log10 p``) of all the pairs of the families, on tier-1 p-values, or on the final ones. Only the
+    pairs that may be below it are read: tier 1 at most ``fdr``, and routed pairs, whose tier-1 p is at most the
+    routing bound.
     """
     bound = settings.fdr if not final else max(2 * settings.fdr, settings.tier2_floor, 0.05)
     filters = [("pass_qc", "=", True), ("log10_p_tier1", "<=", math.log10(bound))]
-    frames, n_pass_qc_r = [], np.zeros(family.n_rows, dtype=np.int64)
-    for c in range(n_chunks):
-        n_pass_qc_r += family.n_pass_qc_r(c)
-        frames.append(read_pairs(family.path, c, ["row", "log10_p_tier1"], filters, final=final))
-    pairs = pd.concat(frames, ignore_index=True)
     column = "log10_p_value" if final else "log10_p_tier1"
-    if not family.by_row:
-        return np.full(family.n_rows, ps.bh_cutoff(pairs[column].to_numpy(), int(n_pass_qc_r.sum()), settings.fdr))
-    by_row = dict(tuple(pairs.groupby("row")[column]))
-    return np.array(
-        [ps.bh_cutoff(by_row.get(r, pd.Series()).to_numpy(), int(n), settings.fdr) for r, n in enumerate(n_pass_qc_r)]
-    )
+    log10_p = [
+        read_pairs(family.path, c, [column], filters, final=final)[column].to_numpy()
+        for family in families
+        for c in range(n_chunks)
+    ]
+    n_pass_qc = sum(int(family.n_pass_qc_r(c).sum()) for family in families for c in range(n_chunks))
+    return ps.bh_cutoff(np.concatenate(log10_p), n_pass_qc, settings.fdr)
 
 
 def read_pairs(
@@ -360,13 +357,13 @@ def _fit_model(frame: pd.DataFrame, settings: Settings) -> NegativeBinomialRegre
 # ---- tier 2 ----
 
 
-def _tier2(family: Family, settings: Settings, chunk: int, genes: np.ndarray, log10_cutoff_r: np.ndarray) -> None:
+def _tier2(family: Family, settings: Settings, chunk: int, genes: np.ndarray, log10_cutoff: float) -> None:
     """Tier 2 of the chunk's routed pairs: gather their cells' residuals, then tilted importance sampling."""
     tier1 = pq.read_table(family.file("tier1", chunk), columns=["pass_qc", "skew", "log10_p_tier1"]).to_pandas()
     n_genes = len(genes)
     row_q, gene_q = np.divmod(np.arange(len(tier1)), n_genes)
     routed = tier1["pass_qc"].to_numpy() & ps.route_to_tier2(
-        tier1["log10_p_tier1"].to_numpy(), tier1["skew"].to_numpy(), log10_cutoff_r[row_q], settings.tier2_floor
+        tier1["log10_p_tier1"].to_numpy(), tier1["skew"].to_numpy(), log10_cutoff, settings.tier2_floor
     )
     pairs = np.flatnonzero(routed)
     log10_p, rse = np.full(len(pairs), np.nan), np.full(len(pairs), np.nan)
