@@ -784,6 +784,15 @@ def memory_available(accelerator: Accelerator) -> dict[str, int]:
     return available
 
 
+def accumulator_budget(accelerator: Accelerator, reserved: int = 0) -> float:
+    """
+    The bytes that the accumulators of a pass may take: half the memory of the host available beyond ``reserved``
+    bytes (the other half is for what they make), and at most 90% of that of the GPU, if the pass runs on one.
+    """
+    host, *gpus = memory_available(accelerator).values()
+    return max(min([(host - reserved) / 2, *(0.9 * n_bytes for n_bytes in gpus)]), 0)
+
+
 def check_accumulator_memory(
     cdata: CellariumData,
     recipes: Sequence[BundleRecipe],

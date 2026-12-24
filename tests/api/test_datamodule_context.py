@@ -6,10 +6,12 @@ import pytest
 
 from cellarium.ml.api._datamodule_context import (
     batch_index_field,
+    cell_values_field,
     check_batch_key,
     temporary_batch_keys,
     temporary_val_split,
 )
+from cellarium.ml.api.cellariumdata import full_coverage_training
 from cellarium.ml.utilities.data import AnnDataField, categories_to_codes
 
 # --- temporary_batch_keys() -------------------------------------------------------------------
@@ -164,3 +166,49 @@ def test_batch_index_field_reads_the_codes_of_the_batch_column(cdata):
     np.testing.assert_array_equal(codes, expected)
     with pytest.raises(ValueError, match="not categorical"):  # the backstop, as the cells are read
         batch_index_field("n_counts")(cells)
+
+
+# --- cell_values_field() ----------------------------------------------------------------------
+
+
+def _check_cell_values_in_batches(cdata):
+    """Every cell is read once, with its own values of an obs column and an obs_computed entry."""
+    depth = np.linspace(1.0, 2.0, cdata.n_obs)
+    cdata.obs_computed["depth"] = depth
+    field = cell_values_field(cdata, ["n_counts", "depth"])
+    datamodule = cdata.datamodule
+    with temporary_batch_keys(datamodule, {"covariates_nc": field}), full_coverage_training(cdata):
+        batches = list(datamodule.train_dataloader())
+    positions = np.concatenate([batch["row_indices_n"] for batch in batches])
+    values = np.concatenate([batch["covariates_nc"] for batch in batches])
+    assert sorted(positions) == list(range(cdata.n_obs))
+    expected = np.stack([cdata.obs["n_counts"].to_numpy(dtype=float), depth], axis=1)
+    np.testing.assert_array_equal(values, expected[positions])
+
+
+@pytest.mark.parametrize("view", [False, True])
+def test_cell_values_field_puts_the_values_of_each_cell_into_its_batch(cdata, view):
+    _check_cell_values_in_batches(cdata[np.array([3, 8, 21, 22, 39])] if view else cdata)
+
+
+def test_cell_values_field_with_workers(make_h5ad_files):
+    from cellarium.ml.api import CellariumData
+
+    paths = make_h5ad_files(n_files=2, cells_per_file=20, n_genes=30)
+    _check_cell_values_in_batches(CellariumData(h5ad_paths=paths, datamodule_num_workers=2))
+
+
+def test_cell_values_field_is_not_read_without_the_positions_of_the_cells(cdata):
+    field = cell_values_field(cdata, ["n_counts"])
+    with pytest.raises(RuntimeError, match="positions of the cells"):
+        field(cdata.datamodule.dadc[np.arange(3)])
+
+
+def test_cell_values_field_rejects_names_it_cannot_read(cdata):
+    cdata.obs_computed["n_counts"] = np.zeros(cdata.n_obs)
+    with pytest.raises(ValueError, match="ambiguous"):
+        cell_values_field(cdata, ["n_counts"])
+    with pytest.raises(KeyError, match="neither"):
+        cell_values_field(cdata, ["no_such_column"])
+    with pytest.raises(ValueError, match="numeric"):
+        cell_values_field(cdata, ["cell_type"])

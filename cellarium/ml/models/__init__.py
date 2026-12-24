@@ -9,10 +9,12 @@ from cellarium.ml.models.hvg_seurat_v3 import HVGSeuratV3
 from cellarium.ml.models.incremental_pca import IncrementalPCA
 from cellarium.ml.models.logistic_regression import LogisticRegression
 from cellarium.ml.models.model import CellariumModel, PredictMixin, TestMixin, ValidateMixin
+from cellarium.ml.models.negative_binomial_regression import NegativeBinomialRegression
 from cellarium.ml.models.nmf import OnlineNonNegativeMatrixFactorization
 from cellarium.ml.models.nmf_amortized import AmortizedOnlineNonNegativeMatrixFactorization
 from cellarium.ml.models.ols import StreamingOrdinaryLeastSquares
 from cellarium.ml.models.onepass_mean_var_std import OnePassMeanVarStd
+from cellarium.ml.models.perturb_seek import PerturbSeekResidualGather, PerturbSeekSums
 from cellarium.ml.models.probabilistic_pca import ProbabilisticPCA
 from cellarium.ml.models.qc_metrics import QCMetrics
 from cellarium.ml.models.scanvi import SCANVI
@@ -31,8 +33,11 @@ __all__ = [
     "HVGSeuratV3",
     "IncrementalPCA",
     "LogisticRegression",
+    "NegativeBinomialRegression",
     "OnePassMeanVarStd",
     "OnlineNonNegativeMatrixFactorization",
+    "PerturbSeekResidualGather",
+    "PerturbSeekSums",
     "PredictMixin",
     "ProbabilisticPCA",
     "QCMetrics",
