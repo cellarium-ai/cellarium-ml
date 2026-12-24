@@ -15,7 +15,9 @@ from scipy import stats
 from cellarium.ml.utilities.perturb_seek.fdr import bh
 
 
-def balanced_folds(n_cells: np.ndarray, n_folds: int, seed: int, tol: float = 0.1, max_tries: int = 100_000) -> np.ndarray:
+def balanced_folds(
+    n_cells: np.ndarray, n_folds: int, seed: int, tol: float = 0.1, max_tries: int = 100_000
+) -> np.ndarray:
     """
     A random fold for each guide, with about as many guides in each fold, whose folds have about the same number of
     cells: the first of up to ``max_tries`` random assignments whose cell fractions are all within ``tol`` of
@@ -67,6 +69,8 @@ def excess_tests(pairs: pd.DataFrame, fdr: float, alpha_pair: float = 0.01) -> p
                 "n_bh_discoveries_within": int(bh(log10_p, fdr).sum()),
             }
         )
-    report = pd.DataFrame(rows, columns=["grna_id", "n_pairs", "n_p_lt_alpha", "binom_p", "ks_p", "n_bh_discoveries_within"])
+    report = pd.DataFrame(
+        rows, columns=["grna_id", "n_pairs", "n_p_lt_alpha", "binom_p", "ks_p", "n_bh_discoveries_within"]
+    )
     report["binom_p_bonferroni"] = np.minimum(1.0, report["binom_p"] * len(report))
     return report

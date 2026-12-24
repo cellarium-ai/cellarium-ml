@@ -159,7 +159,12 @@ class PerturbSeekSums(PerturbSeekModel):
         """Combine the sums of all devices; one pass is all it takes."""
         all_reduce_sums(
             trainer,
-            [self.tested_sums_srg, self.tested_n_rh, self.reference_sums_srhg, self.reference_nonzero_rg,
-             self.reference_n_rh],
+            [
+                self.tested_sums_srg,
+                self.tested_n_rh,
+                self.reference_sums_srhg,
+                self.reference_nonzero_rg,
+                self.reference_n_rh,
+            ],
         )
         trainer.should_stop = True

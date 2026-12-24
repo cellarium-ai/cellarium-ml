@@ -111,12 +111,25 @@ class PerturbSeekModel(CellariumModel):
         rows = {name: getattr(self, name)[codes] for name in self.row_map_names}
         keep = torch.stack(list(rows.values())).ge(0).any(0)
         b_n, z_nc = cell_design(
-            len(x_ng), batch_index_n, log_covariates_nc, covariates_nc, self.n_log_covariates, self.n_covariates,
-            self.residual_dtype, x_ng.device,
+            len(x_ng),
+            batch_index_n,
+            log_covariates_nc,
+            covariates_nc,
+            self.n_log_covariates,
+            self.n_covariates,
+            self.residual_dtype,
+            x_ng.device,
         )
         y, b_n = x_ng[keep].to(self.residual_dtype), b_n[keep]
         mu = nb_mean(z_nc[keep], b_n, self.beta_gd)
-        return keep, {name: rows_n[keep] for name, rows_n in rows.items()}, b_n, y, mu, score_residual(y, mu, self.theta_g)
+        return (
+            keep,
+            {name: rows_n[keep] for name, rows_n in rows.items()},
+            b_n,
+            y,
+            mu,
+            score_residual(y, mu, self.theta_g),
+        )
 
     def on_train_start(self, trainer: pl.Trainer) -> None:
         check_strategy_for_sums(trainer, type(self).__name__)

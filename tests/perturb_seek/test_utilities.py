@@ -178,6 +178,7 @@ def test_fold_change_matches_direct():
     fc, se = ps.fold_change(*sums)
     fc_direct = y.sum(0) / mu.sum(0)
     np.testing.assert_allclose(fc.numpy(), fc_direct)
+    assert se is not None
     np.testing.assert_allclose(se.numpy(), np.sqrt(((y - fc_direct * mu) ** 2).sum(0)) / mu.sum(0))
     assert ps.fold_change(*sums[:2])[1] is None
 

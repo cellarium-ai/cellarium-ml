@@ -8,6 +8,7 @@ outputs, resume and union by target, and its calibration on NT-like guides relab
 """
 
 import shutil
+from typing import Any
 
 import anndata
 import numpy as np
@@ -30,7 +31,7 @@ TARGETING = [f"T{t}{s}" for t in range(4) for s in "ab"]
 # an NT guide with a real, strong effect, which the NT screen must exclude, and only it: it is a large part of the
 # other folds' reference, so they look affected too until it is excluded
 NT_EFFECT = ("NT_0", "G15")
-ARGS = {
+ARGS: dict[str, Any] = {
     "guide_key": "guide",
     "target_key": "target",
     "non_targeting": ["non-targeting"],
@@ -77,7 +78,9 @@ def simulate(path: str) -> dict:
     mu[call == NT_EFFECT[0], GENES == NT_EFFECT[1]] *= 4
     theta = rng.uniform(2, 10, size=len(GENES))
     counts = rng.negative_binomial(theta, theta / (theta + mu)).astype(np.float64)
-    write_screen(path, counts, call, batch, depth, {g: "non-targeting" for g in NT} | {g: f"G{g[1]}_tss" for g in TARGETING})
+    write_screen(
+        path, counts, call, batch, depth, {g: "non-targeting" for g in NT} | {g: f"G{g[1]}_tss" for g in TARGETING}
+    )
     return {"counts": counts, "call": call, "batch": batch, "depth": depth, "z": z}
 
 
@@ -167,13 +170,13 @@ def test_tier2_matches_brute_force_permutations(screen):
     for guide, gene, log10_p, rse in pairs[["grna_id", "response_id", "log10_p_value", "is_rse"]].to_numpy()[:6]:
         g = int(np.flatnonzero(GENES == gene)[0])
         tested = truth["call"] == guide
-        x, mean, S = a[tested, g].sum(), 0.0, 0.0
+        x, mean, S = a[tested, g].sum(), 0.0, np.zeros(20000)
         for h in range(N_BATCH):
             in_batch = truth["batch"] == h
             pool = a[(tested | reference[:, g]) & in_batch, g]
             n = int((tested & in_batch).sum())
             mean += n * pool.mean()
-            S = S + pool[rng.random((20000, len(pool))).argpartition(n, axis=1)[:, :n]].sum(1)
+            S += pool[rng.random((len(S), len(pool))).argpartition(n, axis=1)[:, :n]].sum(1)
         tail = np.mean(S >= x) if x >= mean else np.mean(S <= x)
         p_mc = min(1.0, 2 * tail)
         se = np.sqrt(tail * (1 - tail) / len(S)) / tail
@@ -192,7 +195,9 @@ def test_outputs(screen):
     genes = output.genes()
     assert genes["response_id"].tolist() == GENES.tolist() and genes["converged"].all()
     guides = output.guides().set_index("grna_id")
-    np.testing.assert_array_equal(guides.loc[NT + TARGETING, "n_cells"], [(truth["call"] == g).sum() for g in NT + TARGETING])
+    np.testing.assert_array_equal(
+        guides.loc[NT + TARGETING, "n_cells"], [(truth["call"] == g).sum() for g in NT + TARGETING]
+    )
     assert (guides.loc[TARGETING, "target_gene"] == [f"G{t}" for t in range(4) for _ in "ab"]).all()
     assert NT_EFFECT[1] in guides.loc[NT_EFFECT[0], "excluded_genes"].split(",")
     pairs = output.pairs(columns=["grna_id", "pass_qc", "tier"])
@@ -227,11 +232,13 @@ def test_resume(screen, tmp_path):
 
     again = perturb_seek(cdata, str(path), **ARGS)
     pd.testing.assert_frame_equal(pd.read_parquet(tier2), before)
-    assert [f.stat().st_mtime_ns for f in chunk_files if f != tier2] == [s for f, s in zip(chunk_files, stamps) if f != tier2]
+    assert [f.stat().st_mtime_ns for f in chunk_files if f != tier2] == [
+        s for f, s in zip(chunk_files, stamps) if f != tier2
+    ]
     pd.testing.assert_frame_equal(again.discoveries(), output.discoveries())
 
     with pytest.raises(ValueError, match="other arguments"):
-        perturb_seek(cdata, str(path), **(ARGS | {"fdr": 0.05}))
+        perturb_seek(cdata, str(path), **ARGS, fdr=0.05)
 
 
 # the calibration screen: NT-like guides relabelled as targeting guides ("fake"), so that every pair is null
@@ -255,12 +262,16 @@ def null_screen(tmp_path_factory):
     theta = np.stack([rng.uniform(5, 20, n_gene), rng.uniform(0.5, 2, n_gene)])[batch]
     counts = rng.negative_binomial(theta, theta / (theta + mu)).astype(np.float64)
     path = str(tmp / "null.h5ad")
-    write_screen(path, counts, call, batch, depth, {g: "non-targeting" for g in NULL_NT} | {g: f"fake_{g}" for g in FAKE})
+    write_screen(
+        path, counts, call, batch, depth, {g: "non-targeting" for g in NULL_NT} | {g: f"fake_{g}" for g in FAKE}
+    )
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setenv("DELTACELLS_CACHE", str(tmp / "cache"))
         cdata = CellariumData(h5ad_paths=[path], feature_type_column="feature_type", batch_size=1000)
         arguments = {key: ARGS[key] for key in ("guide_key", "target_key", "non_targeting", "batch_key", "min_nonzero")}
-        yield perturb_seek(cdata, str(tmp / "run"), log_covariates=("depth",), tier2_floor=1.0, accelerator="cpu", **arguments)
+        yield perturb_seek(
+            cdata, str(tmp / "run"), log_covariates=("depth",), tier2_floor=1.0, accelerator="cpu", **arguments
+        )
 
 
 def test_calibration(null_screen):

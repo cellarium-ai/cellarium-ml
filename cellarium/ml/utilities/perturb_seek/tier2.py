@@ -26,9 +26,7 @@ import torch
 _LN10 = math.log(10.0)
 
 
-def route_to_tier2(
-    log10_p: np.ndarray, skew: np.ndarray, log10_cutoff: float | np.ndarray, floor: float
-) -> np.ndarray:
+def route_to_tier2(log10_p: np.ndarray, skew: np.ndarray, log10_cutoff: float | np.ndarray, floor: float) -> np.ndarray:
     """
     Which pairs tier 2 tests (decision 14): those with tier-1 ``p < max(2c, floor)`` and ``|skew| > 0.25``, those with
     ``p < 0.05`` and ``|skew| ≥ 0.5``, and every pair with ``p < 1e-6``. ``c`` is the BH cutoff of the pair's family

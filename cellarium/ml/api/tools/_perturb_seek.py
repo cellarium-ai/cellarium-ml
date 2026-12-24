@@ -22,7 +22,7 @@ import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -48,6 +48,14 @@ _TIER1_BYTES = 64
 _TIER2_TABLE_BYTES, _TIER2_POOL_BYTES, _TIER2_DRAW_BYTES = 12, 32, 48
 
 
+class Design(TypedDict):
+    """The arguments of the models that say what the design is."""
+
+    n_batch: int
+    n_log_covariates: int
+    n_covariates: int
+
+
 @dataclass(frozen=True)
 class Settings:
     """What every family of tests of a run shares."""
@@ -65,7 +73,7 @@ class Settings:
     accelerator: Any
 
     @property
-    def design(self) -> dict[str, int]:
+    def design(self) -> Design:
         """The arguments of the models that say what the design is."""
         return {
             "n_batch": len(self.batch_labels),
@@ -288,9 +296,13 @@ def _tier1(family: Family, settings: Settings, chunk: int, genes: np.ndarray) ->
             rows = slice(start, min(start + step, family.n_rows))
             n_kh = sums.tested_n_rh[rows]
             n_k1 = n_kh.sum(1, keepdim=True)
-            T, skew = ps.tier1_statistics(n_kh, (tested["a"][rows], tested["a2"][rows], tested["a3"][rows]), ref_n_hg, ref_sums_hg)
-            qc = ps.pass_qc(settings.qc_rule, settings.min_nonzero, n_k1, tested["nonzero"][rows], ref_n_g, ref_nnz_g)
-            qc = (qc & T.isfinite()).cpu().numpy()
+            T, skew = ps.tier1_statistics(
+                n_kh, (tested["a"][rows], tested["a2"][rows], tested["a3"][rows]), ref_n_hg, ref_sums_hg
+            )
+            pass_qc = ps.pass_qc(
+                settings.qc_rule, settings.min_nonzero, n_k1, tested["nonzero"][rows], ref_n_g, ref_nnz_g
+            )
+            qc = (pass_qc & T.isfinite()).cpu().numpy()
             T_np, skew_np = T.double().cpu().numpy(), skew.double().cpu().numpy()
             log10_p = np.full(T_np.shape, np.nan)
             log10_p[qc] = ps.skew_normal_log10_p(T_np[qc], skew_np[qc])[0]
@@ -330,7 +342,9 @@ def _fit_frame(family: Family, settings: Settings, chunk: int, genes: np.ndarray
     if not path.exists():
         model = NegativeBinomialRegression(genes, exclude_kg=family.exclusion(genes), **settings.design)
         reference = family.reference
-        model = _pass(reference, genes, model, settings.fit_accelerator, group_index_n=family.nt_index_k[reference.guide_n])
+        model = _pass(
+            reference, genes, model, settings.fit_accelerator, group_index_n=family.nt_index_k[reference.guide_n]
+        )
         assert isinstance(model, NegativeBinomialRegression)
         columns = {
             "response_id": genes,
@@ -425,13 +439,22 @@ def _tier2_group(
     gather_row_r[rows] = np.arange(len(rows))
     gather_row_k = gather_row_r[family.row_k]
     rank_n, tested_n_rh, _ = family.cells.rows(gather_row_k, len(rows), n_batch)
-    tested = _gather(family.cells, fit, settings, gather_row_k, tested_n_rh.sum(1), gather_row_p[by_row], gene_p[by_row], rank_n)
+    tested = _gather(
+        family.cells, fit, settings, gather_row_k, tested_n_rh.sum(1), gather_row_p[by_row], gene_p[by_row], rank_n
+    )
 
     # the reference cells of each gene, in one row of their own
     reference_row_k = np.where(family.reference_k, 0, -1)
     rank_n, reference_n_rh, order = family.reference.rows(reference_row_k, 1, n_batch)
     reference = _gather(
-        family.reference, fit, settings, reference_row_k, reference_n_rh.sum(1), np.zeros(len(genes), int), np.arange(len(genes)), rank_n
+        family.reference,
+        fit,
+        settings,
+        reference_row_k,
+        reference_n_rh.sum(1),
+        np.zeros(len(genes), int),
+        np.arange(len(genes)),
+        rank_n,
     )
 
     tested_start_p = np.empty(len(row_p), dtype=np.int64)
@@ -446,8 +469,8 @@ def _tier2_group(
         "reference_start_p": reference.block_offset_j.to(device)[torch.as_tensor(gene_p, device=device)],
         "reference_n_h": torch.as_tensor(reference_n_rh[0], device=device),
         "reference_group_m": torch.as_tensor(nt_group_m, device=device),
-        "excluded_pk": torch.as_tensor(excluded_pk, device=device) if excluded_pk.any() else None,
     }
+    excluded = torch.as_tensor(excluded_pk, device=device) if excluded_pk.any() else None
     log10_p, rse = np.empty(len(row_p)), np.empty(len(row_p))
     for batch in _tier2_batches(tested_n_rh[gather_row_p], reference_n_rh[0], settings):
         p = torch.as_tensor(batch, device=device)
@@ -459,7 +482,7 @@ def _tier2_group(
             inputs["reference_start_p"][p],
             inputs["reference_n_h"],
             inputs["reference_group_m"],
-            None if inputs["excluded_pk"] is None else inputs["excluded_pk"][p],
+            None if excluded is None else excluded[p],
         )
         result = ps.tier2_log10_p(*blocks, n_pairs=len(batch), n_samples=settings.tier2_samples, generator=generator)
         log10_p[batch], rse[batch] = (r.double().cpu().numpy() for r in result)

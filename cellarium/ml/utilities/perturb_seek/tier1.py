@@ -15,6 +15,8 @@ The guide's own sums are its totals over strata, spread across strata in proport
 skew-normal with mean 0, sd 1 and the exact skewness.
 """
 
+from collections.abc import Sequence
+
 import numpy as np
 import torch
 from scipy import special
@@ -44,9 +46,9 @@ def permutation_moments(
 
 def tier1_statistics(
     n_kh: torch.Tensor,
-    sums_kg: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    sums_kg: Sequence[torch.Tensor],
     ref_n_hg: torch.Tensor,
-    ref_sums_hg: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ref_sums_hg: Sequence[torch.Tensor],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     ``T`` and its exact skewness for each (tested row, gene), from the hybrid sums.

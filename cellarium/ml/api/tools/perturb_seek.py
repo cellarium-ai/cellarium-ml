@@ -138,8 +138,13 @@ def perturb_seek(
 
     nt_k = guides["non_targeting"].to_numpy()
     nt_cells = _nt_cells(cdata, cells, nt_k, path)
-    print(f"perturb_seek: {cdata.n_obs} cells, {len(guides)} guides ({nt_k.sum()} NT), {len(tested)} genes, {len(chunks)} chunks")
-    excluded, last_round = _nt_screen(path, settings, guides, nt_cells, chunks, n_folds, min_exclusion_log2fc, max_rounds)
+    print(
+        f"perturb_seek: {cdata.n_obs} cells, {len(guides)} guides ({nt_k.sum()} NT), {len(tested)} genes, "
+        f"{len(chunks)} chunks"
+    )
+    excluded, last_round = _nt_screen(
+        path, settings, guides, nt_cells, chunks, n_folds, min_exclusion_log2fc, max_rounds
+    )
 
     targeting = np.flatnonzero(~nt_k)
     discovery = Family(
@@ -163,9 +168,9 @@ def perturb_seek(
     fits.to_parquet(path / "genes.parquet", index=False)
     excluded_rows = [(guides.index[k], gene) for k, names in excluded.items() for gene in sorted(names)]
     pd.DataFrame(excluded_rows, columns=["grna_id", "response_id"]).to_parquet(path / "nt_exclusions.parquet")
-    _guide_table(path, settings, guides, cells, discovery, chunks, discoveries, excluded, last_round, n_folds).to_parquet(
-        path / "guides.parquet"
-    )
+    _guide_table(
+        path, settings, guides, cells, discovery, chunks, discoveries, excluded, last_round, n_folds
+    ).to_parquet(path / "guides.parquet")
     run.update(nt_screen_rounds=last_round + 1, seconds=round(time.time() - started, 1))
     (path / "run.json").write_text(json.dumps(run, indent=1))
     return PerturbSeekOutput(str(path))
@@ -197,7 +202,11 @@ def _guides(
     named = targets if target_to_gene is None else target_to_gene(targets).astype(str)
     gene_of_key = pd.Series(keys.index, index=keys.to_numpy()).groupby(level=0).first()
     return pd.DataFrame(
-        {"target": targets.to_numpy(), "non_targeting": nt, "target_gene": named.map(gene_of_key).where(~nt).to_numpy()},
+        {
+            "target": targets.to_numpy(),
+            "non_targeting": nt,
+            "target_gene": named.map(gene_of_key).where(~nt).to_numpy(),
+        },
         index=pd.Index(names.astype(str), name="grna_id"),
     )
 
@@ -252,7 +261,11 @@ def _start(
     targets (as genes) and genes, or a new one, with the genes in chunks whose passes fit in memory.
     """
     record = path / "run.json"
-    identity = {"arguments": arguments, "target_genes": guides["target_gene"].fillna("").to_dict(), "genes": genes.tolist()}
+    identity = {
+        "arguments": arguments,
+        "target_genes": guides["target_gene"].fillna("").to_dict(),
+        "genes": genes.tolist(),
+    }
     if record.exists():
         run = json.loads(record.read_text())
         if any(run[key] != value for key, value in identity.items()):
@@ -343,7 +356,9 @@ def _nt_screen(
         hits = []
         for fold, family in enumerate(families):
             for frame in _final_pairs(family, settings, chunks, ["row", "response_id", "log_2_fold_change"]):
-                frame = frame[(frame["log10_p_value"] <= log10_cutoff) & (frame["log_2_fold_change"].abs() >= min_log2fc)]
+                frame = frame[
+                    (frame["log10_p_value"] <= log10_cutoff) & (frame["log_2_fold_change"].abs() >= min_log2fc)
+                ]
                 guide = nt_codes[fold_of == fold][frame["row"].to_numpy()]
                 gene = frame["response_id"].astype(str).to_numpy()
                 hits.append(pd.DataFrame({"guide": guide, "gene": gene, "log10_p": frame["log10_p_value"].to_numpy()}))
@@ -386,7 +401,7 @@ def _folds(
 # ---- outputs ----
 
 
-def _final_pairs(family: Family, settings: Settings, chunks: list[np.ndarray], columns: list[str]):
+def _final_pairs(family: Family, settings: Settings, chunks: list[np.ndarray], columns: list[str] | None):
     """The QC-passing pairs of each chunk that may be BH discoveries, with their final ``log10_p_value``."""
     bound = max(2 * settings.fdr, settings.tier2_floor, 0.05)
     filters = [("pass_qc", "=", True), ("log10_p_tier1", "<=", math.log10(bound))]
@@ -428,9 +443,15 @@ def _guide_table(
     table["n_discoveries"] = discoveries["grna_id"].astype(str).value_counts().reindex(targeting, fill_value=0)
 
     columns = ["grna_id", "log_2_fold_change", "T"]
-    on_target = pd.concat([read_pairs(discovery.path, c, columns, [("on_target", "=", True)]) for c in range(len(chunks))])
+    on_target = pd.concat(
+        [read_pairs(discovery.path, c, columns, [("on_target", "=", True)]) for c in range(len(chunks))]
+    )
     on_target.index = pd.Index(on_target["grna_id"].astype(str))
-    for column, source in (("ontarget_log2fc", "log_2_fold_change"), ("ontarget_T", "T"), ("ontarget_log10_p", "log10_p_value")):
+    for column, source in (
+        ("ontarget_log2fc", "log_2_fold_change"),
+        ("ontarget_T", "T"),
+        ("ontarget_log10_p", "log10_p_value"),
+    ):
         table[column] = on_target[source]
     siblings = {target: list(members) for target, members in table.loc[targeting].groupby("target").groups.items()}
     table["n_siblings"] = pd.Series({g: len(m) - 1 for m in siblings.values() for g in m})
@@ -446,7 +467,9 @@ def _guide_table(
 
     # the NT guides: the report of the last round of the screen, and their exclusions
     rotation = [
-        read_pairs(path / "nt_screen" / f"round_{last_round}" / f"fold_{fold}", c, ["grna_id"], [("pass_qc", "=", True)])
+        read_pairs(
+            path / "nt_screen" / f"round_{last_round}" / f"fold_{fold}", c, ["grna_id"], [("pass_qc", "=", True)]
+        )
         for fold in range(n_folds)
         for c in range(len(chunks))
     ]
@@ -454,7 +477,9 @@ def _guide_table(
     table = table.join(report.set_index(report["grna_id"].astype(str)).drop(columns="grna_id"))
     nt = np.flatnonzero(table["non_targeting"].to_numpy())
     table["n_excluded_genes"] = pd.Series({table.index[k]: len(excluded.get(k, ())) for k in nt})
-    table["excluded_genes"] = pd.Series({table.index[k]: ",".join(sorted(excluded.get(k, ()))) for k in nt}, dtype=object)
+    table["excluded_genes"] = pd.Series(
+        {table.index[k]: ",".join(sorted(excluded.get(k, ()))) for k in nt}, dtype=object
+    )
     return table.reset_index()
 
 
@@ -484,7 +509,16 @@ def _concordance(
                 others = np.delete(rows, i)
                 x, y = T[row, genes_used], T[others][:, genes_used].mean(0)
                 mine, theirs = found[row], found[others].any(0)
-                sums[row] += [len(x), x.sum(), y.sum(), x @ y, x @ x, y @ y, (mine & theirs).sum(), (mine | theirs).sum()]
+                sums[row] += [
+                    len(x),
+                    x.sum(),
+                    y.sum(),
+                    x @ y,
+                    x @ x,
+                    y @ y,
+                    (mine & theirs).sum(),
+                    (mine | theirs).sum(),
+                ]
     n, sx, sy, sxy, sxx, syy, both, either = sums.T
     with np.errstate(invalid="ignore", divide="ignore"):
         corr = (n * sxy - sx * sy) / np.sqrt((n * sxx - sx**2) * (n * syy - sy**2))

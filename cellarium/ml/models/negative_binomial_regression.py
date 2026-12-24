@@ -189,7 +189,13 @@ class NegativeBinomialRegression(CellariumModel):
         assert_arrays_equal("var_names_g", var_names_g, "self.var_names_g", self.var_names_g)
         y = x_ng.to(torch.float64)
         b_n, z_nc = cell_design(
-            len(y), batch_index_n, log_covariates_nc, covariates_nc, self.n_log_covariates, self.n_covariates, y.dtype,
+            len(y),
+            batch_index_n,
+            log_covariates_nc,
+            covariates_nc,
+            self.n_log_covariates,
+            self.n_covariates,
+            y.dtype,
             y.device,
         )
         w_ng = self._weights(y, group_index_n)
@@ -260,10 +266,11 @@ class NegativeBinomialRegression(CellariumModel):
 
     def on_train_start(self, trainer: pl.Trainer) -> None:
         """Checks that the trainer can run the whole fit, and that DDP leaves each device's sums alone."""
-        if 0 <= trainer.max_epochs < self.max_epochs:  # -1: no limit
+        max_epochs = trainer.max_epochs
+        if max_epochs is not None and 0 <= max_epochs < self.max_epochs:  # None or -1: no limit
             raise ValueError(
                 f"NegativeBinomialRegression can take up to {self.max_epochs} epochs, but the trainer's max_epochs is "
-                f"{trainer.max_epochs}. Use the model's max_epochs."
+                f"{max_epochs}. Use the model's max_epochs."
             )
         check_strategy_for_sums(trainer, type(self).__name__)
 

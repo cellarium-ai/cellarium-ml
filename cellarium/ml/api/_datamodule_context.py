@@ -7,11 +7,11 @@ Context managers for temporarily mutating a :class:`CellariumAnnDataDataModule`,
 restrict validation/train-val splits for the duration of a single training run.
 """
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pandas as pd
@@ -116,8 +116,8 @@ class CellValuesField:
 def cell_values_field(cdata: "CellariumData", names: Sequence[str]) -> CellValuesField:
     """
     The numeric ``obs`` columns or ``obs_computed`` entries ``names`` of the cells of ``cdata``, as a
-    :class:`CellValuesField` of float64 values (a missing value is ``NaN``). A name that is both an ``obs`` column and an
-    ``obs_computed`` entry is an error, as in :meth:`CellariumData.groupby`.
+    :class:`CellValuesField` of float64 values (a missing value is ``NaN``). A name that is both an ``obs`` column and
+    an ``obs_computed`` entry is an error, as in :meth:`CellariumData.groupby`.
 
     Raises:
         KeyError: If a name is neither an ``obs`` column nor an ``obs_computed`` entry.
@@ -135,7 +135,7 @@ def cell_values_field(cdata: "CellariumData", names: Sequence[str]) -> CellValue
 @contextmanager
 def temporary_batch_keys(
     datamodule: CellariumAnnDataDataModule,
-    extra_batch_keys: dict[str, AnnDataField | CellValuesField],
+    extra_batch_keys: Mapping[str, AnnDataField | CellValuesField],
 ) -> Iterator[None]:
     """
     Temporarily merge ``extra_batch_keys`` into ``datamodule.batch_keys`` for the duration of the
@@ -168,7 +168,8 @@ def temporary_batch_keys(
                 obs_columns_to_validate.append(key)
 
     try:
-        datamodule.batch_keys.update(extra_batch_keys)
+        # a CellValuesField stands in for an AnnDataField: the datasets that know the cells' positions read it
+        datamodule.batch_keys.update(cast(Mapping[str, AnnDataField], extra_batch_keys))
         if h5ad_dadc is not None:
             # mutate the schema object in place: LazyAnnData instances hold a reference to this exact
             # object, so reassigning `dadc.schema` (a new object) would not affect already-constructed shards

@@ -78,5 +78,13 @@ def test_the_blocks_must_be_sorted_by_row():
     sim, fit_model, _ = fit(N_BATCH, N_LOG_COVARIATES, N_COVARIATES, exclude=False)
     with pytest.raises(ValueError, match="nondecreasing"):
         PerturbSeekResidualGather(
-            VAR_NAMES_G, ROW_K, [1, 1, 0], [0, 1, 0], [0, 0, 0], fit_model, N_BATCH, N_LOG_COVARIATES, N_COVARIATES
+            VAR_NAMES_G,
+            ROW_K,
+            np.array([1, 1, 0]),
+            np.array([0, 1, 0]),
+            np.array([0, 0, 0]),
+            fit_model,
+            N_BATCH,
+            N_LOG_COVARIATES,
+            N_COVARIATES,
         )

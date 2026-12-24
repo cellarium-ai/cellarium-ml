@@ -16,7 +16,7 @@ DTYPES = [torch.float64, torch.float32]
 Strata = list[tuple[np.ndarray, np.ndarray]]
 
 
-def as_blocks(pairs: list[Strata], dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
+def as_blocks(pairs: list[Strata], dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """The padded block arrays of :func:`tier2_log10_p`, with junk in the padding, shuffled among the cells."""
     rng = np.random.default_rng(1)
     rows = [(p, a, tested) for p, strata in enumerate(pairs) for a, tested in strata]
@@ -43,7 +43,7 @@ def enumerated_log10_p(strata: Strata) -> float:
     for a, tested in strata:
         per_stratum = [sum(c) for c in itertools.combinations(sign * a, tested.sum())]
         sums = np.add.outer(sums, per_stratum).ravel()
-    return np.log10(min(1.0, 2 * np.mean(sums >= sign * x - 1e-9 * (1 + abs(x)))))
+    return np.log10(min(1.0, 2 * float(np.mean(sums >= sign * x - 1e-9 * (1 + abs(x))))))
 
 
 def lattice_log10_p(strata: Strata) -> float:
@@ -63,9 +63,9 @@ def lattice_log10_p(strata: Strata) -> float:
 
 def check_against(exact: list[float], log10_p: torch.Tensor, rse: torch.Tensor) -> None:
     ratio = 10.0 ** (log10_p.double().numpy() - np.array(exact))
-    rse = rse.double().numpy()
-    assert (rse < 0.1).all()
-    np.testing.assert_array_less(np.abs(ratio - 1), 5 * rse + 1e-3)
+    error = rse.double().numpy()
+    assert (error < 0.1).all()
+    np.testing.assert_array_less(np.abs(ratio - 1), 5 * error + 1e-3)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -123,7 +123,9 @@ def test_saddlepoint_tilt_solves_the_saddlepoint_equations():
     def equations(st: np.ndarray) -> np.ndarray:
         s, t = st[0], st[1:]
         p = [special.expit(s * pool + t_b + special.logit(n / m)) for pool, t_b, (m, n) in zip(pools, t, sizes)]
-        return np.r_[sum(pool @ p_b for pool, p_b in zip(pools, p)) - x, [p_b.sum() - n for p_b, (_, n) in zip(p, sizes)]]
+        return np.r_[
+            sum(pool @ p_b for pool, p_b in zip(pools, p)) - x, [p_b.sum() - n for p_b, (_, n) in zip(p, sizes)]
+        ]
 
     solution = optimize.fsolve(equations, np.zeros(1 + len(sizes)), xtol=1e-13)
     assert np.abs(equations(solution)).max() < 1e-9
