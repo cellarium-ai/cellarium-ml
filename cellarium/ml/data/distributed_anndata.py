@@ -98,7 +98,6 @@ class DistributedAnnDataCollection(AnnCollection, DistributedCollection):
 
         >>> dadc = DistributedAnnDataCollection(
         ...     "gs://bucket-name/folder/adata{000..005}.h5ad",
-        ...     shard_size=10000,  # use if shards are sized evenly
         ...     max_cache_size=2)
 
     Example 2::
@@ -106,7 +105,7 @@ class DistributedAnnDataCollection(AnnCollection, DistributedCollection):
         >>> dadc = DistributedAnnDataCollection(
         ...     "gs://bucket-name/folder/adata{000..005}.h5ad",
         ...     shard_size=10000,
-        ...     last_shard_size=6000,  # use if the size of the last shard is different
+        ...     last_shard_size=6000,  # avoid reading the last file during initialization
         ...     max_cache_size=2)
 
     Example 3::
@@ -123,11 +122,11 @@ class DistributedAnnDataCollection(AnnCollection, DistributedCollection):
             List of global cell indices (limits) for the last cells in each shard.
             If ``None``, the limits are inferred from ``shard_size`` and ``last_shard_size``.
         shard_size:
-            The number of cells in each anndata file (shard).
-            Must be specified if the ``limits`` is not provided.
+            The number of cells in each shard except the last. If both ``limits`` and
+            ``shard_size`` are ``None``, this is inferred from the first file.
         last_shard_size:
-            Last shard size. If not ``None``, the last shard will have this size possibly
-            different from ``shard_size``.
+            The number of cells in the last shard. If both ``limits`` and ``last_shard_size``
+            are ``None``, the last file is read during initialization to infer its size.
         max_cache_size:
             Max size of the cache.
         cache_size_strictly_enforced:
@@ -175,27 +174,30 @@ class DistributedAnnDataCollection(AnnCollection, DistributedCollection):
         obs_columns_to_validate: Sequence[str] | None = None,
     ):
         self.filenames = list(braceexpand(filenames) if isinstance(filenames, str) else filenames)
-        if (shard_size is None) and (last_shard_size is not None):
-            raise ValueError("If `last_shard_size` is specified then `shard_size` must also be specified.")
-        if limits is None:
-            if shard_size is None:
-                raise ValueError("If `limits` is `None` then `shard_size` must be specified`")
-            limits = [shard_size * (i + 1) for i in range(len(self.filenames))]
-            if last_shard_size is not None:
-                limits[-1] = limits[-1] - shard_size + last_shard_size
-        else:
+        if limits is not None:
+            if shard_size is None and last_shard_size is not None:
+                raise ValueError("With `limits` and `last_shard_size`, `shard_size` must also be specified.")
             limits = list(limits)
-        if len(limits) != len(self.filenames):
-            raise ValueError(
-                f"The number of points in `limits` ({len(limits)}) must match "
-                f"the number of `filenames` ({len(self.filenames)})."
-            )
+            if len(limits) != len(self.filenames):
+                raise ValueError(
+                    f"The number of points in `limits` ({len(limits)}) must match "
+                    f"the number of `filenames` ({len(self.filenames)})."
+                )
+        if not self.filenames:
+            raise ValueError("At least one filename is required.")
         # lru cache
         self.cache = LRU(max_cache_size)
         self.max_cache_size = max_cache_size
         self.cache_size_strictly_enforced = cache_size_strictly_enforced
         # schema
         adata0 = self.cache[self.filenames[0]] = read_h5ad_file(self.filenames[0])
+        if limits is None:
+            if shard_size is None:
+                shard_size = len(adata0)
+            if last_shard_size is None:
+                last_shard_size = len(adata0) if len(self.filenames) == 1 else len(read_h5ad_file(self.filenames[-1]))
+            limits = [shard_size * (i + 1) for i in range(len(self.filenames))]
+            limits[-1] += last_shard_size - shard_size
         if len(adata0) != limits[0]:
             raise ValueError(
                 f"The number of cells in the first anndata file ({len(adata0)}) "
