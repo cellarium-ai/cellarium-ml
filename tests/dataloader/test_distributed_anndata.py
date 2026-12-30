@@ -4,6 +4,7 @@
 import os
 import pickle
 from pathlib import Path
+from unittest.mock import call, patch
 
 import numpy as np
 import pandas as pd
@@ -107,8 +108,8 @@ def test_init_dat(dat: DistributedAnnDataCollection):
 
 
 @pytest.mark.parametrize("num_shards", [3, 4, 10])
-@pytest.mark.parametrize("last_shard_size", [1, 2, 3, None])
-def test_init_shard_size(adatas_path: Path, num_shards: int, last_shard_size: int | None):
+@pytest.mark.parametrize("last_shard_size", [1, 2, 3])
+def test_init_shard_size(adatas_path: Path, num_shards: int, last_shard_size: int):
     shard_size = 2
     filenames = str(os.path.join(adatas_path, f"adata.{{000..{num_shards - 1:03}}}.h5ad"))
     dadc = DistributedAnnDataCollection(
@@ -118,12 +119,39 @@ def test_init_shard_size(adatas_path: Path, num_shards: int, last_shard_size: in
         max_cache_size=1,
     )
 
-    actual_len = len(dadc)
-    expected_len = num_shards * shard_size
-    if last_shard_size is not None:
-        expected_len = expected_len + last_shard_size - shard_size
+    assert len(dadc) == (num_shards - 1) * shard_size + last_shard_size
 
-    assert actual_len == expected_len
+
+@pytest.mark.parametrize("shard_size", [None, 3])
+@pytest.mark.parametrize("last_shard_size", [None, 2])
+def test_infer_shard_sizes(adatas_path: Path, shard_size: int | None, last_shard_size: int | None):
+    filenames = [str(adatas_path / "adata.001.h5ad"), str(adatas_path / "adata.000.h5ad")]
+    with patch("cellarium.ml.data.distributed_anndata.read_h5ad_file", wraps=read_h5ad_file) as read:
+        dadc = DistributedAnnDataCollection(filenames, shard_size=shard_size, last_shard_size=last_shard_size)
+
+    expected_reads = filenames if last_shard_size is None else filenames[:1]
+    assert read.call_args_list == [call(filename) for filename in expected_reads]
+    assert dadc.limits == [3, 5]
+    assert len(dadc) == 5
+
+
+def test_infer_single_shard_size(adatas_path: Path):
+    filename = str(adatas_path / "adata.000.h5ad")
+    with patch("cellarium.ml.data.distributed_anndata.read_h5ad_file", wraps=read_h5ad_file) as read:
+        dadc = DistributedAnnDataCollection(filename)
+
+    read.assert_called_once_with(filename)
+    assert len(dadc) == 2
+
+
+def test_empty_filenames():
+    with pytest.raises(ValueError, match="At least one filename"):
+        DistributedAnnDataCollection([])
+
+
+def test_explicit_limits_reject_last_shard_size_alone():
+    with pytest.raises(ValueError, match="`shard_size` must also be specified"):
+        DistributedAnnDataCollection(["adata.h5ad"], limits=[2], last_shard_size=2)
 
 
 @pytest.mark.parametrize(
